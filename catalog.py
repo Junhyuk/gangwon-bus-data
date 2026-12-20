@@ -73,9 +73,7 @@ def validate(data):
             raise ValueError("invalid text")
 
 
-def write_snapshot(folder: Path, city: str, data: Catalog, epoch: int):
-    if type(epoch) is not int or epoch <= 0:
-        raise ValueError("invalid epoch")
+def logical_records(city: str, data: Catalog):
     validate(data)
     namespace = NAMESPACES[city]
     routes = [(i, *r, len(data.stops[r.id])) for i, r in enumerate(data.routes)]
@@ -83,6 +81,14 @@ def write_snapshot(folder: Path, city: str, data: Catalog, epoch: int):
     logical = [1, city, namespace, routes, stops]
     content = digest(json.dumps(logical, ensure_ascii=False, separators=(",", ":"),
                                 allow_nan=False).encode())
+    return content, routes, stops
+
+
+def write_snapshot(folder: Path, city: str, data: Catalog, epoch: int):
+    if type(epoch) is not int or epoch <= 0:
+        raise ValueError("invalid epoch")
+    content, routes, stops = logical_records(city, data)
+    namespace = NAMESPACES[city]
     path = folder / f"{city}.sqlite"
     path.touch(exist_ok=False)
     with closing(sqlite3.connect(path)) as db, db:

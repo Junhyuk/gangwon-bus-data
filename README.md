@@ -21,8 +21,15 @@ python3 -B synthetic.py "$sample_dir"
 1. 운영자가 각 BIS·TAGO의 자동 수집 허용 범위와 쿼터를 확인합니다. 공개 이전에는 6개 도시별 재배포 권한, 출처 표시, 이용 조건도 확인하고 요구되는 문구를 먼저 반영합니다. **승인 전에는 배포를 활성화하지 않습니다.**
 2. 검토한 이 프로젝트만 독립 저장소의 `main`에 둡니다. 다른 저장소의 이력·소스, 인증 정보, DB, 테스트 산출물을 포함하지 않습니다. 최초 `latest.json`은 빈 도시 사전이며 이미 운영 중인 포인터·이력을 덮어쓰지 않습니다.
 3. Workflow dispatch 기본값 `mode=offline`은 키나 제공기관 호출 없이 합성 데이터만 검증합니다. 승인된 도시만 Actions 변수 `BIS_GANGNEUNG_ENABLED`, `BIS_SAMCHEOK_ENABLED`, `BIS_SOKCHO_ENABLED` 각각을 `true`로 설정합니다. TAGO 수집 승인 후 Actions secret `TAGO_SERVICE_KEY`에 **디코딩된** 키를 등록합니다. 미설정 도시는 호출하지 않고 PermissionError로 표시합니다.
-4. `main`에서 `mode=smoke`로 실행합니다. Actions 요약에서 **실제 6개 도시 모두 성공**했는지, 노선·경유 건수와 누락 여부가 정상인지 확인합니다. 전체 요청량을 소모하지만 배포 스위치와 관계없이 포인터·파일·이력을 공개하지 않습니다. 로컬에서 승인된 동일 점검은 위 변수를 환경으로 공급한 뒤 `python3 -B delivery.py`입니다. 이전 버전 비교에는 GitHub CLI(`gh`)와 해당 저장소 읽기 권한이 필요합니다.
-5. 6개 도시의 수집·재배포 권한 및 smoke 결과를 운영자가 검토한 뒤에만 Actions 변수 `CATALOG_RELEASE_ENABLED=true`로 설정합니다. 이 스위치가 운영자 승인입니다. 이전 smoke 실행 이력을 자동 조회하지 않습니다. `main` 직접 push 및 Release 생성 권한이 필요합니다. 매주 화·금 06:00 UTC(한국 15:00, Actions 대기 지연 가능)에 자동으로 수집·비교·배포합니다. 수동 배포는 `mode=publish`입니다. 중지 시 변수를 해제하고 진행 중인 작업도 확인합니다. 비활성 상태에서는 예약 실행이 오프라인 검사만 수행하고 Actions 요약에 이를 표시하며, 수동 배포 요청은 실패합니다. 배포 후 raw 포인터, 도시별 Release asset 다운로드, 크기·SHA, 이력을 대조합니다.
+4. 자동 수집만 승인됐다면 **`CATALOG_COLLECTION_ENABLED=true`만 설정하고 `CATALOG_RELEASE_ENABLED`는 끕니다.** 수동 `mode=check` 또는 매주 화·금 06:00 UTC(한국 15:00, Actions 대기 지연 가능)에 실제 자료를 수집하고 이전 집계와 비교해 `checks.json`만 `main`에 push합니다. 이 모드에서는 SQLite를 만들지 않으며 `latest.json`·Release·변경 이력을 읽거나 쓰지 않습니다.
+5. 배포 전 `main`에서 `mode=smoke`로 실행합니다. Actions 요약에서 **실제 6개 도시 모두 성공**했는지, 노선·경유 건수와 누락 여부가 정상인지 확인합니다. 전체 요청량을 소모하지만 두 스위치와 관계없이 집계·포인터·파일·이력을 쓰지 않습니다. 로컬에서 승인된 동일 점검은 위 변수를 환경으로 공급한 뒤 `python3 -B delivery.py`입니다. 이전 버전 비교에는 GitHub CLI(`gh`)와 해당 저장소 읽기 권한이 필요합니다.
+6. 6개 도시의 수집·재배포 권한 및 smoke 결과를 운영자가 검토한 뒤에만 Actions 변수 `CATALOG_RELEASE_ENABLED=true`로 설정합니다. 이 스위치가 운영자 승인입니다. 이전 smoke 실행 이력을 자동 조회하지 않습니다. `main` 직접 push 및 Release 생성 권한이 필요합니다. 활성화하면 예약 실행은 집계 전용 대신 실제 배포를 수행합니다. 수동 `mode=publish`와 `mode=check`는 각각 해당 스위치가 켜져 있어야 하며 다른 모드로 전환되지 않습니다. 배포 후 raw 포인터, 도시별 Release asset 다운로드, 크기·SHA, 이력을 대조합니다. 예약 수집까지 중지하려면 두 스위치를 모두 끄고 진행 중인 작업도 확인합니다. 두 스위치가 꺼지면 예약 실행은 오프라인 검사만 수행합니다.
+
+## 수집 전용 결과
+
+`checks.json`은 앱이 읽는 `latest.json`과 독립적인 운영용 집계입니다. `schema_version: 1` 및 `checks[city]`만 포함합니다. 도시마다 이번 `status`와 `checked_at`, 마지막 정상 수집의 `verified_at`·`content_sha256`·`route_count`·`occurrence_count`만 기록합니다. 시각은 UTC epoch 초입니다. 최초 성공은 `initial`, 이후 마지막 정상 논리 해시와 비교해 `changed` 또는 `unchanged`입니다. 노선·경유의 이름·ID, 응답, URL, 오류 상세는 저장하지 않습니다.
+
+수집·검증 실패 또는 직전 정상 노선/경유 총건수의 80% 미만이면 `failed`로 표시하고 마지막 정상 수치를 유지합니다. 성공 이력이 없으면 상태와 확인 시각만 표기합니다. 실패 도시가 있으면 집계를 반영한 뒤 실패 종료합니다. 기존 집계 파일이 손상되면 덮어쓰지 않고 중단합니다. 개별 노선 ID·노선별 경유 감소 검사는 원본 비교가 가능한 배포·smoke에서만 수행합니다.
 
 ## 입력 및 검증
 

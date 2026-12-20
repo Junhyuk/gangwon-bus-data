@@ -8,7 +8,7 @@ name: Gangwon static catalogs
         type: choice
         description: Only publish after redistribution approval and successful smoke
         default: offline
-        options: [offline, smoke, publish]
+        options: [offline, smoke, check, publish]
 
 concurrency:
   group: catalog-main
@@ -29,15 +29,18 @@ jobs:
         run: |
           python3 -B -m unittest -v
           python3 -B synthetic.py "$RUNNER_TEMP/synthetic"
-      - name: Explain disabled publication
+      - name: Explain disabled run
         if: >-
-          (github.event_name == 'schedule' || inputs.mode == 'publish') &&
-          vars.CATALOG_RELEASE_ENABLED != 'true'
+          (github.event_name == 'schedule' && vars.CATALOG_COLLECTION_ENABLED != 'true' &&
+           vars.CATALOG_RELEASE_ENABLED != 'true') ||
+          (inputs.mode == 'check' && vars.CATALOG_COLLECTION_ENABLED != 'true') ||
+          (inputs.mode == 'publish' && vars.CATALOG_RELEASE_ENABLED != 'true')
         run: |
-          echo '### Offline only: live collection and publication disabled' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Confirm collection and redistribution rights, check a successful six-city smoke run, then set `CATALOG_RELEASE_ENABLED=true`.' >> "$GITHUB_STEP_SUMMARY"
+          echo '### Offline only: requested operation disabled' >> "$GITHUB_STEP_SUMMARY"
+          echo 'For aggregate checks only, confirm automatic collection rights and set `CATALOG_COLLECTION_ENABLED=true`.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Keep `CATALOG_RELEASE_ENABLED` off until redistribution approval and a successful six-city smoke run.' >> "$GITHUB_STEP_SUMMARY"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            echo '::error::Publication requested but disabled.'
+            echo '::error::Requested operation disabled.'
             exit 1
           fi
 
@@ -47,6 +50,8 @@ jobs:
       github.repository == 'Junhyuk/gangwon-bus-data' &&
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke') ||
+       ((github.event_name == 'schedule' || inputs.mode == 'check') &&
+        vars.CATALOG_COLLECTION_ENABLED == 'true') ||
        ((github.event_name == 'schedule' || inputs.mode == 'publish') &&
         vars.CATALOG_RELEASE_ENABLED == 'true'))
     runs-on: ubuntu-latest
@@ -62,11 +67,20 @@ jobs:
           BIS_GANGNEUNG_ENABLED: ${{ vars.BIS_GANGNEUNG_ENABLED }}
           BIS_SAMCHEOK_ENABLED: ${{ vars.BIS_SAMCHEOK_ENABLED }}
           BIS_SOKCHO_ENABLED: ${{ vars.BIS_SOKCHO_ENABLED }}
+          CATALOG_COLLECTION_ENABLED: ${{ vars.CATALOG_COLLECTION_ENABLED }}
           CATALOG_RELEASE_ENABLED: ${{ vars.CATALOG_RELEASE_ENABLED }}
           CATALOG_MODE: ${{ inputs.mode }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = schedule ] || [ "$CATALOG_MODE" = publish ]; then
-            python3 -B delivery.py --publish
-          else
-            python3 -B delivery.py
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            if [ "$CATALOG_RELEASE_ENABLED" = true ]; then
+              CATALOG_MODE=publish
+            else
+              CATALOG_MODE=check
+            fi
           fi
+          case "$CATALOG_MODE" in
+            check) python3 -B delivery.py --check ;;
+            publish) python3 -B delivery.py --publish ;;
+            smoke) python3 -B delivery.py ;;
+            *) exit 1 ;;
+          esac

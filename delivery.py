@@ -10,18 +10,19 @@ from tempfile import TemporaryDirectory
 import time
 
 from catalog import (Catalog, MAX_BYTES, MAX_OCCURRENCES, MAX_ROUTES, NAMESPACES,
-                     diff, json_bytes, read_previous, tag, write_snapshot)
+                     diff, json_bytes, logical_records, read_previous, tag, write_snapshot)
 from providers import BIS, Client, collect
 
 REPO = "Junhyuk/gangwon-bus-data"
 
 
-def allowed():
+def allowed(mode="publish"):
     event = os.getenv("GITHUB_EVENT_NAME")
-    requested = event == "schedule" or (event == "workflow_dispatch" and os.getenv("CATALOG_MODE") == "publish")
+    switch = {"check": "CATALOG_COLLECTION_ENABLED", "publish": "CATALOG_RELEASE_ENABLED"}[mode]
+    requested = event == "schedule" or (event == "workflow_dispatch" and os.getenv("CATALOG_MODE") == mode)
     return (requested and os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_REPOSITORY") == REPO
             and os.getenv("GITHUB_REF") == "refs/heads/main"
-            and os.getenv("CATALOG_RELEASE_ENABLED") == "true")
+            and os.getenv(switch) == "true")
 
 
 def check_previous(city, previous, epoch):
@@ -69,6 +70,57 @@ def run(root, *args):
     subprocess.run(list(args), cwd=root, check=True, capture_output=True, timeout=180)
 
 
+def previous_aggregates(path, epoch):
+    if not path.exists():
+        return {}
+    payload = json.loads(path.read_bytes())
+    if (not isinstance(payload, dict) or payload.get("schema_version") != 1
+            or not isinstance(payload.get("checks"), dict)
+            or payload["checks"].keys() != NAMESPACES.keys()):
+        raise ValueError("invalid check baseline")
+    previous = {}
+    for city, item in payload["checks"].items():
+        if (not isinstance(item, dict) or item.get("status") not in ("initial", "changed", "unchanged", "failed")
+                or type(item.get("checked_at")) is not int or not 0 < item["checked_at"] < epoch):
+            raise ValueError("invalid check or outdated run")
+        if item["status"] == "failed" and item.keys() == {"status", "checked_at"}:
+            continue
+        if (not isinstance(item.get("content_sha256"), str)
+                or not re.fullmatch(r"[a-f0-9]{64}", item["content_sha256"])
+                or not all(type(item.get(k)) is int for k in ("verified_at", "route_count", "occurrence_count"))
+                or not 0 < item["verified_at"] <= item["checked_at"]
+                or not 1 <= item["route_count"] <= MAX_ROUTES
+                or not 0 <= item["occurrence_count"] <= MAX_OCCURRENCES):
+            raise ValueError("invalid check metrics")
+        previous[city] = {key: item[key] for key in
+                          ("content_sha256", "verified_at", "route_count", "occurrence_count")}
+    return previous
+
+
+def check_only(root, epoch, source):
+    old = previous_aggregates(root / "checks.json", epoch)
+    latest, changes, errors = old.copy(), set(), {}
+    for city in NAMESPACES:
+        try:
+            digest, routes, stops = logical_records(city, source(city))
+            if city in old:
+                baseline = old[city]
+                if (len(routes) < 0.8 * baseline["route_count"]
+                        or len(stops) < 0.8 * baseline["occurrence_count"]):
+                    raise ValueError("unexpected decline")
+                if digest != baseline["content_sha256"]:
+                    changes.add(city)
+            latest[city] = dict(content_sha256=digest, verified_at=epoch,
+                                route_count=len(routes), occurrence_count=len(stops))
+        except Exception:
+            errors[city] = "-"
+    checks = report_checks(old, latest, changes, errors, epoch, "collection only (no release)")
+    for city, metrics in latest.items():
+        checks[city].update(metrics)
+    commit_json(root, "checks.json", {"schema_version": 1, "checks": checks}, tag(epoch))
+    return int(bool(errors))
+
+
 def report_checks(old, latest, changes, errors, epoch, mode):
     checks = {}
     lines = [f"### Catalog comparison: {mode}", "",
@@ -96,7 +148,7 @@ def report_checks(old, latest, changes, errors, epoch, mode):
 
 def publish(root, folder, manifest, changes, epoch):
     version = tag(epoch)
-    paths = ["latest.json"]
+    paths = []
     if changes:
         assets = [str(folder / f"{city}.sqlite") for city in sorted(changes)]
         run(root, "gh", "release", "create", version, *assets, "--repo", REPO,
@@ -108,10 +160,15 @@ def publish(root, folder, manifest, changes, epoch):
         with (root / filename).open("xb") as stream:
             stream.write(json_bytes(changes))
         paths.append(filename)
-    temp = root / "latest.json.tmp"
+    commit_json(root, "latest.json", manifest, version, *paths)
+
+
+def commit_json(root, name, manifest, version, *extra):
+    paths = [name, *extra]
+    temp = root / (name + ".tmp")
     with temp.open("xb") as stream:
         stream.write(json_bytes(manifest))
-    temp.replace(root / "latest.json")
+    temp.replace(root / name)
     run(root, "git", "add", "--", *paths)
     run(root, "git", "-c", "user.name=github-actions[bot]", "-c",
         "user.email=41898282+github-actions[bot]@users.noreply.github.com",
@@ -121,15 +178,15 @@ def publish(root, folder, manifest, changes, epoch):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--publish", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--publish", action="store_true")
+    modes.add_argument("--check", action="store_true", help="record aggregate checks only")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
-    if args.publish and not (allowed() and (root / ".git").is_dir()):
-        parser.error("publication disabled")
-    pointer = json.loads((root / "latest.json").read_bytes())
-    old = pointer["cities"]
-    if pointer["schema_version"] != 1 or not isinstance(old, dict) or not old.keys() <= NAMESPACES.keys():
-        raise ValueError("bad manifest")
+    if args.publish or args.check:
+        mode = "check" if args.check else "publish"
+        if not (allowed(mode) and (root / ".git").is_dir()):
+            parser.error(mode + " disabled")
     client = Client()
     key = os.environ.pop("TAGO_SERVICE_KEY", "").strip()
     epoch = int(time.time())
@@ -146,6 +203,14 @@ def main():
             if not key:
                 raise PermissionError("TAGO key not configured")
             return collect(city, client, key)
+
+        if args.check:
+            return check_only(root, epoch, source)
+
+        pointer = json.loads((root / "latest.json").read_bytes())
+        old = pointer["cities"]
+        if pointer["schema_version"] != 1 or not isinstance(old, dict) or not old.keys() <= NAMESPACES.keys():
+            raise ValueError("bad manifest")
 
         def download(city, entry):
             filename = f"{city}.sqlite"

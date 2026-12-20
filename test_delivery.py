@@ -5,7 +5,7 @@ import os
 import shutil
 import sqlite3
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -34,31 +34,116 @@ class DeliveryTests(unittest.TestCase):
     def previous(self, city, entry):
         return self.root / (city + ".sqlite")
 
-    def scheduled_run(self, old, source, *, smoke=False):
+    def scheduled_run(self, old, source, *, smoke=False, check=False, manual=False,
+                      enabled=True, epoch=200):
         pointer = self.root / "latest.json"
         pointer.write_text(json.dumps({"schema_version": 1, "cities": old}))
-        (self.root / ".git").mkdir()
+        (self.root / ".git").mkdir(exist_ok=True)
         summary = self.root / "summary.md"
         env = dict(GITHUB_REPOSITORY="Junhyuk/gangwon-bus-data", GITHUB_REF="refs/heads/main",
-                   GITHUB_ACTIONS="true", CATALOG_RELEASE_ENABLED="true",
-                   GITHUB_EVENT_NAME="workflow_dispatch" if smoke else "schedule",
-                   CATALOG_MODE="smoke" if smoke else "", GITHUB_STEP_SUMMARY=str(summary),
+                   GITHUB_ACTIONS="true", CATALOG_RELEASE_ENABLED="false" if check else "true",
+                   CATALOG_COLLECTION_ENABLED="true" if enabled else "false",
+                   GITHUB_EVENT_NAME="workflow_dispatch" if smoke or manual else "schedule",
+                   CATALOG_MODE="smoke" if smoke else ("check" if manual else ""),
+                   GITHUB_STEP_SUMMARY=str(summary),
                    BIS_SOKCHO_ENABLED="true", BIS_GANGNEUNG_ENABLED="true",
                    BIS_SAMCHEOK_ENABLED="true", TAGO_SERVICE_KEY="fake")
 
+        self.commands = []
         def offline_command(root, *args):
+            self.commands.append(args)
             if args[:3] == ("gh", "release", "download"):
                 name = args[args.index("--pattern") + 1]
                 shutil.copyfile(root / name, Path(args[args.index("--dir") + 1]) / name)
 
-        argv = ["delivery.py"] if smoke else ["delivery.py", "--publish"]
+        argv = ["delivery.py"] if smoke else ["delivery.py", "--check" if check else "--publish"]
         with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), \
              patch("delivery.__file__", str(self.root / "delivery.py")), \
              patch("delivery.collect", side_effect=lambda city, *_: source(city)), \
-             patch("delivery.run", offline_command), patch("time.time", return_value=200), \
-             redirect_stdout(io.StringIO()):
-            code = delivery.main()
+             patch("delivery.run", offline_command), patch("time.time", return_value=epoch), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            try:
+                code = delivery.main()
+            except SystemExit as exc:
+                code = exc.code
         return code, json.loads(pointer.read_text()), summary.read_text() if summary.exists() else ""
+
+    def test_scheduled_check_commits_only_aggregate_fields(self):
+        with patch("sqlite3.connect", side_effect=AssertionError("no database in check mode")):
+            code, pointer, summary = self.scheduled_run(self.old, lambda _: sample("private"), check=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(pointer, self.manifest)
+        self.assertFalse((self.root / "history").exists())
+        self.assertIn("collection", summary)
+        payload = json.loads((self.root / "checks.json").read_text())
+        self.assertEqual(set(payload), {"schema_version", "checks"})
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(set(payload["checks"]),
+                         {"gangneung", "samcheok", "sokcho", "wonju", "taebaek", "chuncheon"})
+        for entry in payload["checks"].values():
+            self.assertEqual(set(entry), {"status", "checked_at", "verified_at", "route_count",
+                                          "occurrence_count", "content_sha256"})
+            self.assertRegex(entry["content_sha256"], r"^[0-9a-f]{64}$")
+            self.assertEqual(entry["status"], "initial")
+            self.assertEqual(entry["checked_at"], 200)
+            self.assertEqual(entry["verified_at"], 200)
+            self.assertEqual((entry["route_count"], entry["occurrence_count"]), (2, 5))
+        self.assertNotIn("private", str(payload) + summary + str(self.commands))
+        self.assertTrue(all(args[0] == "git" for args in self.commands))
+        self.assertEqual(self.commands[0], ("git", "add", "--", "checks.json"))
+        self.assertEqual(self.commands[1][self.commands[1].index("--") + 1:], ("checks.json",))
+
+    def test_manual_check_compares_last_success_even_after_failures(self):
+        def first(city):
+            if city == "gangneung":
+                raise ValueError("private")
+            return sample()
+
+        def second(city):
+            if city == "wonju":
+                return sample("B")
+            if city == "sokcho":
+                return Catalog([Route("r", "1")], {"r": sample().stops["r"]})
+            if city == "taebaek":
+                raise OSError("private")
+            return sample()
+
+        file = self.root / "checks.json"
+        code, _, _ = self.scheduled_run({}, first, check=True, manual=True)
+        self.assertEqual(code, 1)
+        old = json.loads(file.read_text())["checks"]
+        self.assertEqual(old["gangneung"], {"status": "failed", "checked_at": 200})
+        code, _, summary = self.scheduled_run({}, second, check=True, epoch=300)
+        self.assertEqual(code, 1)
+        current = json.loads(file.read_text())["checks"]
+        self.assertEqual(current["wonju"]["status"], "changed")
+        self.assertEqual(current["samcheok"]["status"], "unchanged")
+        self.assertEqual(current["gangneung"]["status"], "initial")
+        for city in ("sokcho", "taebaek"):
+            self.assertEqual(current[city], dict(old[city], status="failed", checked_at=300))
+        self.assertNotIn("private", summary + file.read_text())
+        code, _, _ = self.scheduled_run({}, lambda _: sample(), check=True, epoch=400)
+        self.assertEqual(code, 0)
+        recovered = json.loads(file.read_text())["checks"]
+        self.assertEqual(recovered["taebaek"]["status"], "unchanged")
+        self.assertEqual(recovered["taebaek"]["verified_at"], 400)
+
+    def test_disabled_manual_check_does_not_collect_or_write(self):
+        contacted = []
+        code, _, _ = self.scheduled_run({}, contacted.append, check=True, manual=True, enabled=False)
+        self.assertEqual(code, 2)
+        self.assertFalse(contacted)
+        self.assertFalse(self.commands)
+        self.assertFalse((self.root / "checks.json").exists())
+
+    def test_malformed_aggregate_baseline_is_not_overwritten(self):
+        file = self.root / "checks.json"
+        bad = '{"schema_version":1,"checks":{"wonju":{"content_sha256":"private"}}}'
+        file.write_text(bad)
+        with self.assertRaises(ValueError):
+            self.scheduled_run({}, lambda _: sample(), check=True)
+        self.assertEqual(file.read_text(), bad)
+        self.assertFalse(self.commands)
 
     def test_first_release_records_six_initial_checks(self):
         code, pointer, summary = self.scheduled_run({}, lambda _: sample())
