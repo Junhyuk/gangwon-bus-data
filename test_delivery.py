@@ -1,9 +1,11 @@
 import hashlib
+import io
 import json
 import os
+import shutil
 import sqlite3
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -27,9 +29,97 @@ class DeliveryTests(unittest.TestCase):
         self.assets.mkdir()
         self.old = {city: write_snapshot(self.root, city, sample(), 100)
                     for city in ["wonju", "sokcho", "taebaek", "gangneung"]}
+        self.manifest = {"schema_version": 1, "cities": self.old}
 
     def previous(self, city, entry):
         return self.root / (city + ".sqlite")
+
+    def scheduled_run(self, old, source, *, smoke=False):
+        pointer = self.root / "latest.json"
+        pointer.write_text(json.dumps({"schema_version": 1, "cities": old}))
+        (self.root / ".git").mkdir()
+        summary = self.root / "summary.md"
+        env = dict(GITHUB_REPOSITORY="Junhyuk/gangwon-bus-data", GITHUB_REF="refs/heads/main",
+                   GITHUB_ACTIONS="true", CATALOG_RELEASE_ENABLED="true",
+                   GITHUB_EVENT_NAME="workflow_dispatch" if smoke else "schedule",
+                   CATALOG_MODE="smoke" if smoke else "", GITHUB_STEP_SUMMARY=str(summary),
+                   BIS_SOKCHO_ENABLED="true", BIS_GANGNEUNG_ENABLED="true",
+                   BIS_SAMCHEOK_ENABLED="true", TAGO_SERVICE_KEY="fake")
+
+        def offline_command(root, *args):
+            if args[:3] == ("gh", "release", "download"):
+                name = args[args.index("--pattern") + 1]
+                shutil.copyfile(root / name, Path(args[args.index("--dir") + 1]) / name)
+
+        argv = ["delivery.py"] if smoke else ["delivery.py", "--publish"]
+        with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), \
+             patch("delivery.__file__", str(self.root / "delivery.py")), \
+             patch("delivery.collect", side_effect=lambda city, *_: source(city)), \
+             patch("delivery.run", offline_command), patch("time.time", return_value=200), \
+             redirect_stdout(io.StringIO()):
+            code = delivery.main()
+        return code, json.loads(pointer.read_text()), summary.read_text() if summary.exists() else ""
+
+    def test_first_release_records_six_initial_checks(self):
+        code, pointer, summary = self.scheduled_run({}, lambda _: sample())
+        self.assertEqual(code, 0)
+        cities = {"gangneung", "samcheok", "sokcho", "wonju", "taebaek", "chuncheon"}
+        self.assertEqual(set(pointer["cities"]), cities)
+        self.assertEqual(pointer.get("checks"), {
+            city: {"status": "initial", "checked_at": 200} for city in cities})
+        self.assertIn("wonju", summary)
+        self.assertIn("initial", summary)
+
+    def test_first_release_blocked_on_one_failed_city(self):
+        def source(city):
+            if city == "samcheok":
+                raise OSError("private")
+            return sample()
+        code, pointer, summary = self.scheduled_run({}, source)
+        self.assertEqual(code, 1)
+        self.assertEqual(pointer, {"schema_version": 1, "cities": {}})
+        self.assertFalse((self.root / "history").exists())
+        self.assertIn("blocked", summary)
+        self.assertNotIn("private", summary)
+
+    def test_scheduled_checks_distinguish_changes_from_failure(self):
+        def source(city):
+            if city == "wonju":
+                return sample("B")
+            if city == "sokcho":
+                return sample()
+            raise OSError("private")
+        code, pointer, summary = self.scheduled_run(self.old, source)
+        self.assertEqual(code, 1)
+        checks = pointer.get("checks", {})
+        self.assertEqual(checks.get("wonju"), {"status": "changed", "checked_at": 200})
+        self.assertEqual(checks.get("sokcho"), {"status": "unchanged", "checked_at": 200})
+        self.assertEqual(checks.get("taebaek"), {"status": "failed", "checked_at": 200})
+        self.assertEqual(pointer["cities"]["taebaek"], self.old["taebaek"])
+        history = json.loads(next((self.root / "history").glob("*.json")).read_text())
+        self.assertEqual(set(history), {"wonju"})
+        self.assertIn("failed", summary)
+        self.assertNotIn("private", summary)
+
+    def test_all_failed_checks_advance_without_changing_assets(self):
+        def fail(city):
+            raise OSError("private")
+        code, pointer, _ = self.scheduled_run(self.old, fail)
+        self.assertEqual(code, 1)
+        self.assertEqual(pointer["cities"], self.old)
+        self.assertEqual(pointer.get("checks"), {
+            city: {"status": "failed", "checked_at": 200}
+            for city in ("gangneung", "samcheok", "sokcho", "wonju", "taebaek", "chuncheon")})
+        self.assertFalse((self.root / "history").exists())
+
+    def test_smoke_reports_six_cities_without_publication_even_when_enabled(self):
+        code, pointer, summary = self.scheduled_run({}, lambda _: sample(), smoke=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(pointer, {"schema_version": 1, "cities": {}})
+        self.assertFalse((self.root / "history").exists())
+        self.assertIn("smoke", summary)
+        for city in ("gangneung", "samcheok", "sokcho", "wonju", "taebaek", "chuncheon"):
+            self.assertIn(city, summary)
 
     def test_update_only_changed_preserve_failed_and_unchanged(self):
         def source(city):
@@ -140,7 +230,7 @@ class DeliveryTests(unittest.TestCase):
                 self.assertNotIn(str(self.assets / "sokcho.sqlite"), args)
         changes = {"wonju": {"added": ["$(example)"]}}
         with patch("subprocess.run", run):
-            delivery.publish(self.root, self.assets, self.old, changes, 100)
+            delivery.publish(self.root, self.assets, self.manifest, changes, 100)
         self.assertEqual(events[0][:3], ["gh", "release", "create"])
         self.assertEqual(events[-1][:2], ["git", "push"])
         self.assertNotIn("example", str(events))
@@ -150,12 +240,12 @@ class DeliveryTests(unittest.TestCase):
 
     def test_failed_release_never_replaces_pointer(self):
         with patch("subprocess.run", side_effect=OSError), self.assertRaises(OSError):
-            delivery.publish(self.root, self.assets, self.old, {"wonju": {}}, 100)
+            delivery.publish(self.root, self.assets, self.manifest, {"wonju": {}}, 100)
         self.assertFalse((self.root / "latest.json").exists())
 
     def test_no_release_when_unchanged(self):
         with patch("subprocess.run") as run:
-            delivery.publish(self.root, self.assets, self.old, {}, 100)
+            delivery.publish(self.root, self.assets, self.manifest, {}, 100)
         self.assertTrue(all(call.args[0][0] == "git" for call in run.call_args_list))
         self.assertFalse((self.root / "history").exists())
 

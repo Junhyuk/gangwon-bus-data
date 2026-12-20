@@ -69,7 +69,32 @@ def run(root, *args):
     subprocess.run(list(args), cwd=root, check=True, capture_output=True, timeout=180)
 
 
-def publish(root, folder, latest, changes, epoch):
+def report_checks(old, latest, changes, errors, epoch, mode):
+    checks = {}
+    lines = [f"### Catalog comparison: {mode}", "",
+             "| City | Status | Routes | Occurrences | Error |", "|---|---|---:|---:|---|"]
+    for city in NAMESPACES:
+        if city in errors:
+            status = "failed"
+        elif city not in old:
+            status = "initial"
+        elif city in changes:
+            status = "changed"
+        else:
+            status = "unchanged"
+        checks[city] = {"status": status, "checked_at": epoch}
+        entry = {} if city in errors else latest[city]
+        routes, stops = entry.get("route_count", "-"), entry.get("occurrence_count", "-")
+        lines.append(f"| {city} | {status} | {routes} | {stops} | {errors.get(city, '-')} |")
+    report = "\n".join(lines)
+    print(report)
+    if summary := os.getenv("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as stream:
+            print(report, file=stream)
+    return checks
+
+
+def publish(root, folder, manifest, changes, epoch):
     version = tag(epoch)
     paths = ["latest.json"]
     if changes:
@@ -85,7 +110,7 @@ def publish(root, folder, latest, changes, epoch):
         paths.append(filename)
     temp = root / "latest.json.tmp"
     with temp.open("xb") as stream:
-        stream.write(json_bytes({"schema_version": 1, "cities": latest}))
+        stream.write(json_bytes(manifest))
     temp.replace(root / "latest.json")
     run(root, "git", "add", "--", *paths)
     run(root, "git", "-c", "user.name=github-actions[bot]", "-c",
@@ -129,14 +154,14 @@ def main():
             return previous / filename
 
         latest, changes, errors = prepare(old, folder, epoch, source, download)
-        for city in NAMESPACES:
-            if city in errors:
-                print(city, "retained or absent:", errors[city])
-            else:
-                print(city, "changed" if city in changes else "unchanged",
-                      latest[city]["route_count"], latest[city]["occurrence_count"])
-        if args.publish and latest != old:
-            publish(root, folder, latest, changes, epoch)
+        blocked = not old and bool(errors)
+        mode = "publish" if args.publish else "smoke (no publication)"
+        if args.publish and blocked:
+            mode = "initial publication blocked (requires all six cities)"
+        checks = report_checks(old, latest, changes, errors, epoch, mode)
+        if args.publish and not blocked:
+            manifest = {"schema_version": 1, "cities": latest, "checks": checks}
+            publish(root, folder, manifest, changes, epoch)
         return int(bool(errors))
 
 

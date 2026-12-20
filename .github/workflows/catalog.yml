@@ -29,6 +29,17 @@ jobs:
         run: |
           python3 -B -m unittest -v
           python3 -B synthetic.py "$RUNNER_TEMP/synthetic"
+      - name: Explain disabled publication
+        if: >-
+          (github.event_name == 'schedule' || inputs.mode == 'publish') &&
+          vars.CATALOG_RELEASE_ENABLED != 'true'
+        run: |
+          echo '### Offline only: live collection and publication disabled' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Confirm collection and redistribution rights, check a successful six-city smoke run, then set `CATALOG_RELEASE_ENABLED=true`.' >> "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo '::error::Publication requested but disabled.'
+            exit 1
+          fi
 
   collect:
     needs: offline
