@@ -114,7 +114,8 @@ class ProviderTests(unittest.TestCase):
                 with self.assertRaises((OSError, ValueError)) as raised:
                     providers.collect("wonju", client, "fake")
                 self.assertEqual(len(requests), count + 2)
-                self.assertEqual(providers.error_diagnostic(raised.exception), token + " (stops 1/2)")
+                suffix = " [PageLimit]" if code == "99" else ""
+                self.assertEqual(providers.error_diagnostic(raised.exception), token + " (stops 1/2)" + suffix)
 
     def test_non_json_html_and_portal_are_diagnosed_without_body(self):
         for body, expected in [(b"<html>private</html>", "NonJSON"),
@@ -172,9 +173,35 @@ class ProviderTests(unittest.TestCase):
     def test_tago_99_budget_shared_between_pages_of_same_route(self):
         unknown = {"response": {"header": {"resultCode": "99"}}}
         client, requests = scripted_client(unknown, unknown, page([{}] * 300, 301), unknown)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as raised:
             providers.tago_rows("chuncheon", client, "fake", "R")
         self.assertEqual(requests, [("1", 0), ("1", 1), ("1", 3), ("2", 3.5)])
+        self.assertEqual(providers.error_diagnostic(raised.exception), "TAGO99 [RouteLimit]")
+
+    def test_tago_99_credits_unique_valid_stop_pages_only_and_caps_at_32(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        empty = page([], 0)
+        invalid = page([], 1)
+        for successes, budget in [(7, 8), (8, 9), (90, 19), (200, 32)]:
+            with self.subTest(successes=successes):
+                client, requests = scripted_client(*([empty] * successes), empty, page({"routeid": "R"}),
+                                                   invalid, *([unknown, invalid] * (budget + 1)))
+                def fetch(rid=None):
+                    return providers.tago_rows("chuncheon", client, "fake", rid)
+                for i in range(successes):
+                    fetch(str(i))
+                fetch("0")  # duplicate
+                fetch()  # roster
+                with self.assertRaises(ValueError):
+                    fetch("invalid")
+                for i in range(budget):
+                    with self.assertRaises(ValueError) as failure:
+                        fetch(f"retry-{i}")
+                    self.assertNotIsInstance(failure.exception, providers.TagoStopError99)
+                with self.assertRaises(providers.TagoStopError99) as raised:
+                    fetch("exhausted")
+                self.assertEqual(providers.error_diagnostic(raised.exception), "TAGO99 [CityBudget]")
+                self.assertEqual(len(requests), successes + 3 + budget * 2 + 1)
 
     def test_tago_roster_recovers_99_for_each_city(self):
         unknown = {"response": {"header": {"resultCode": "99"}}}
@@ -192,15 +219,15 @@ class ProviderTests(unittest.TestCase):
     def test_tago_roster_limit_preserves_stage_and_rejects_partial_pages(self):
         unknown = {"response": {"header": {"resultCode": "99"}}}
         first = page([{"routeid": str(i)} for i in range(300)], total=301)
-        for payloads, pages in [
-            ([unknown] * 3, ["1", "1", "1"]),
-            ([unknown, unknown, first, unknown], ["1", "1", "1", "2"]),
-            ([{"response": {"header": {"resultCode": "04"}}}, unknown, unknown], ["1", "1", "1"]),
+        for payloads, pages, reason in [
+            ([unknown] * 3, ["1", "1", "1"], "PageLimit"),
+            ([unknown, unknown, first, unknown], ["1", "1", "1", "2"], "RosterLimit"),
+            ([{"response": {"header": {"resultCode": "04"}}}, unknown, unknown], ["1", "1", "1"], "PageLimit"),
         ]:
             client, requests = scripted_client(*payloads)
             with self.assertRaises(ValueError) as raised:
                 providers.collect("wonju", client, "fake")
-            self.assertEqual(providers.error_diagnostic(raised.exception), "TAGO99 (list 0/0)")
+            self.assertEqual(providers.error_diagnostic(raised.exception), f"TAGO99 (list 0/0) [{reason}]")
             self.assertEqual([n for n, _ in requests], pages)
 
     def test_tago_roster_and_stops_share_eight_retries(self):
@@ -209,7 +236,7 @@ class ProviderTests(unittest.TestCase):
         client, requests = scripted_client(unknown, unknown, roster, *([unknown, unknown, page([], 0)] * 4))
         with self.assertRaises(ValueError) as raised:
             providers.collect("wonju", client, "fake")
-        self.assertEqual(providers.error_diagnostic(raised.exception), "TAGO99 (stops 3/4)")
+        self.assertEqual(providers.error_diagnostic(raised.exception), "TAGO99 (stops 3/4) [CityBudget]")
         self.assertEqual(len(requests), 13)
 
     def test_tago_no_retry_for_other_endpoints_cities_portal_rejection_or_auth(self):

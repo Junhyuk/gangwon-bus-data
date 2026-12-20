@@ -27,6 +27,7 @@ TAGO_STOPS = TAGO_BASE + "getRouteAcctoThrghSttnList"
 _Reason = Enum("_Reason", "HTTP403 HTTP429 HTTP4xx HTTP5xx HTTPError TLSVerification TLSFailure "
                          "Timeout DNS Network NonJSON TAGO04 TAGO99 TAGOQuota TAGOAccess "
                          "TAGOPortal TAGORejected InvalidPayload")
+_Limit = Enum("_Limit", "PageLimit RouteLimit RosterLimit CityBudget")
 
 
 def error_diagnostic(exc) -> str | None:
@@ -34,13 +35,15 @@ def error_diagnostic(exc) -> str | None:
     reason = getattr(exc, "_provider_reason", None)
     if not isinstance(reason, _Reason):
         return None
+    limit = getattr(exc, "_tago_limit", None)
+    suffix = f" [{limit.name}]" if isinstance(limit, _Limit) else ""
     progress = getattr(exc, "_provider_progress", None)
     if (type(progress) is not tuple or len(progress) != 2
             or not all(type(n) is int for n in progress)
             or not 0 <= progress[0] <= progress[1] <= MAX_ROUTES):
-        return reason.name
+        return reason.name + suffix
     done, total = progress
-    return f"{reason.name} ({'stops' if total else 'list'} {done}/{total})"
+    return f"{reason.name} ({'stops' if total else 'list'} {done}/{total}){suffix}"
 
 
 def _mark(exc, reason):
@@ -111,6 +114,7 @@ class Client:
         self.host_ready = {}
         self.city_retries = {}
         self.route_retries = {}
+        self.valid_stop_pages = {code: set() for code in TAGO.values()}
 
     def close(self):
         if self._tago is not None:
@@ -174,8 +178,17 @@ class Client:
                     route = (city, params.get("routeId"))
                     used = self.route_retries.get(route, 0)
                     total = self.city_retries.get(city, 0)
-                    if (url == TAGO_STOPS and not route[1]) or attempt == 2 or used >= 2 or total >= 8:
+                    if url == TAGO_STOPS and not route[1]:
+                        return result
+                    budget = min(32, 8 + len(self.valid_stop_pages[city]) // 8)
+                    if attempt == 2 or used >= 2 or total >= budget:
                         error = TagoStopError99() if url == TAGO_STOPS else ValueError("TAGO error")
+                        if attempt == 2:
+                            error._tago_limit = _Limit.PageLimit
+                        elif used >= 2:
+                            error._tago_limit = _Limit.RouteLimit if route[1] else _Limit.RosterLimit
+                        else:
+                            error._tago_limit = _Limit.CityBudget
                         raise _mark(error, _Reason.TAGO99)
                     self.route_retries[route] = used + 1
                     self.city_retries[city] = total + 1
@@ -341,17 +354,20 @@ def tago_rows(city, fetch, key, route=None):
             raise ValueError("invalid total")
         total = count
         items = body.get("items")
-        if total == 0 and items in (None, "", {}):
-            return []
         if isinstance(items, dict) and "item" in items:
             items = items["item"]
-            if total == 0 and items in (None, ""):
-                return []
             if isinstance(items, dict):
                 items = [items]
+        if total == 0 and items in (None, "", {}):
+            items = []
         chunk = rows(items)
         if len(chunk) != min(300, total - len(result)):
             raise ValueError("incomplete page")
+        if route and isinstance(fetch, Client):
+            # Only complete, validated stop pages earn credit. Saturate after 24 increments.
+            pages = fetch.valid_stop_pages[TAGO[city]]
+            if len(pages) < 24 * 8:
+                pages.add((route, n))
         result.extend(chunk)
         if len(result) == total:
             return result
