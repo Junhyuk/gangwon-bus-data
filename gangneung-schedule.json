@@ -1,0 +1,11 @@
+{
+  "changed_at": 1797743341,
+  "content_sha256": "dcadae832b70a6a4a15a7faa348393876130dbb58b0e45f2fb950035aad231b8",
+  "row_count": 410,
+  "schema_version": 1,
+  "sha256": "627fe476d41426ad5fff8e9fe8041c31c9126bd1073cce4872212f68b29d0f58",
+  "size_bytes": 45056,
+  "status": "initial",
+  "tag": "gn-schedule-20261220-050901",
+  "verified_at": 1797743341
+}
