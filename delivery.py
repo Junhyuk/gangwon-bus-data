@@ -13,7 +13,7 @@ from contextlib import closing
 
 from catalog import (Catalog, MAX_BYTES, MAX_OCCURRENCES, MAX_ROUTES, NAMESPACES,
                      diff, json_bytes, read_previous, tag, write_snapshot)
-from providers import BIS, Client, TLSFailure, TagoStopError99, collect, error_diagnostic
+from providers import BIS, TAGO, Client, TLSFailure, TagoStopError99, collect, error_diagnostic
 
 REPO = "Junhyuk/gangwon-bus-data"
 
@@ -248,6 +248,9 @@ def main():
             except Exception as exc:
                 print(f"{city}: {error_category(exc)}", flush=True)
                 raise
+            finally:
+                if city in TAGO:
+                    print(f"{city}: transport {client.tago_diagnostic(city)}", flush=True)
             print(f"{city}: fetched {len(data.routes)} routes", flush=True)
             return data
 

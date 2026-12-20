@@ -29,7 +29,10 @@ def scripted_client(*payloads):
     def send(req, timeout):
         params = parse_qs(urlsplit(req.full_url).query)
         requests.append((params["pageNo"][0], now[0]))
-        body = BytesIO(json.dumps(payloads[len(requests) - 1]).encode())
+        payload = payloads[len(requests) - 1]
+        if isinstance(payload, Exception):
+            raise payload
+        body = BytesIO(json.dumps(payload).encode())
         body.status = 200
         return body
     return providers.Client(send, lambda: now[0], advance), requests
@@ -104,7 +107,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_tago_diagnostic_counts_only_finished_routes_and_redacts_provider_messages(self):
         roster = page([{"routeid": "secret-A", "routeno": 1}, {"routeid": "secret-B", "routeno": 2}], 2)
-        for code, token, count in [("04", "TAGO04", 3), ("99", "TAGO99", 3),
+        for code, token, count in [("04", "TAGO04", 3), ("99", "TAGO99", 6),
                                    ("22", "TAGOQuota", 1), ("31", "TAGOAccess", 1),
                                    ("secret", "TAGORejected", 1), (None, "TAGOPortal", 1)]:
             with self.subTest(code=code):
@@ -114,7 +117,7 @@ class ProviderTests(unittest.TestCase):
                 with self.assertRaises((OSError, ValueError)) as raised:
                     providers.collect("wonju", client, "fake")
                 self.assertEqual(len(requests), count + 2)
-                suffix = " [PageLimit]" if code == "99" else ""
+                suffix = " [RecoveryFailed]" if code == "99" else ""
                 self.assertEqual(providers.error_diagnostic(raised.exception), token + " (stops 1/2)" + suffix)
 
     def test_non_json_html_and_portal_are_diagnosed_without_body(self):
@@ -144,6 +147,141 @@ class ProviderTests(unittest.TestCase):
             self.assertEqual(providers.error_diagnostic(failure), "InvalidPayload")
         failure._provider_progress = (9999, 10000)
         self.assertEqual(providers.error_diagnostic(failure), "InvalidPayload (stops 9999/10000)")
+
+    def test_transport_diagnostic_rejects_untrusted_reason_attributes(self):
+        failure = ValueError("private")
+        failure._provider_reason = failure
+        failure.name = "private"
+        client, _ = scripted_client(failure)
+        with self.assertRaises(ValueError):
+            providers.collect("wonju", client, "private")
+        self.assertEqual(client.tago_diagnostic("wonju"),
+                         "sends=1 retry99=0 cooldowns=0 recovered=0 last=InvalidPayload")
+
+    def test_non_tago_request_still_allows_no_query(self):
+        def send(request, timeout):
+            self.assertEqual(request.full_url, "https://example.test/")
+            result = BytesIO(b'{"list": []}')
+            result.status = 200
+            return result
+        self.assertEqual(providers.Client(send)("https://example.test/", None, {}), {"list": []})
+
+    def test_bulk_tago_99_delays_only_failed_page_once(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        roster = page({"routeid": "R", "routeno": "1"})
+        for city in ("wonju", "taebaek", "chuncheon"):
+            with self.subTest(city=city):
+                client, requests = scripted_client(roster, page([{"nodenm": "A"}] * 300, 301),
+                                                   unknown, unknown, unknown, page({"nodenm": "B"}, 301, 2))
+                try:
+                    data = providers.collect(city, client, "fake")
+                except providers.TagoStopError99:
+                    self.fail("missing delayed recovery")
+                self.assertEqual(len(data.stops["R"]), 301)
+                self.assertEqual(requests, [("1", 0), ("1", .5), ("2", 1), ("2", 2), ("2", 4), ("2", 19)])
+                self.assertEqual(client.tago_diagnostic(city),
+                                 "sends=6 retry99=3 cooldowns=1 recovered=1 last=TAGO99/TAGO99/TAGO99/OK")
+
+    def test_bulk_tago_mixed_failures_then_99_recover_same_roster_and_stop_pages(self):
+        unknown = {"response": {"header": {"resultCode": 99, "resultMsg": "private"}}}
+        busy = {"response": {"header": {"resultCode": "04"}}}
+        roster = page({"routeid": "private", "routeno": "1"})
+        for city in providers.TAGO:
+            with self.subTest(city=city):
+                client, requests = scripted_client(TimeoutError("private"), busy, unknown, unknown, unknown,
+                                                   roster, busy, unknown, unknown, page({"nodenm": "stop"}))
+                try:
+                    data = providers.collect(city, client, "private")
+                except ValueError:
+                    self.fail("mixed transient errors must not disable bulk 99 recovery")
+                self.assertEqual(len(data.stops["private"]), 1)
+                self.assertEqual([t for _, t in requests], [0, 1, 3, 18, 78, 258, 258.5, 259.5, 260.5, 275.5])
+                self.assertEqual(client.tago_diagnostic(city),
+                                 "sends=10 retry99=5 cooldowns=4 recovered=2 last=TAGO04/TAGO99/TAGO99/OK")
+
+    def test_last_retry_sequence_survives_single_success_and_is_isolated_by_city(self):
+        roster = page({"routeid": "private", "routeno": "1"})
+        busy = {"response": {"header": {"resultCode": "04"}}}
+        client, _ = scripted_client(busy, roster, page([], 0), roster, page([], 0))
+        for city in ("wonju", "taebaek"):
+            providers.collect(city, client, "private")
+        self.assertEqual(client.tago_diagnostic("wonju"), "sends=3 retry99=0 cooldowns=0 recovered=0 last=TAGO04/OK")
+        self.assertEqual(client.tago_diagnostic("taebaek"), "sends=2 retry99=0 cooldowns=0 recovered=0 last=-")
+        self.assertEqual(client.tago_diagnostic("chuncheon"), "sends=0 retry99=0 cooldowns=0 recovered=0 last=-")
+
+    def test_bulk_tago_delayed_recovery_counts_toward_both_caps(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        ok = page([], 0)
+        # At 40 prior successes, the city can afford a 13th retry, but
+        # the first two failing pages exhausted the six long retries.
+        for prior, limit, done, sends, cooldowns in [(40, "RecoveryLimit", 42, 56, 6),
+                                                    (0, "CityBudget", 1, 11, 4)]:
+            roster = page([{"routeid": str(i)} for i in range(prior + 3)], prior + 3)
+            client, requests = scripted_client(roster, *([ok] * prior), *([unknown] * 5 + [ok]) * 3)
+            with self.assertRaises(providers.TagoStopError99) as raised:
+                providers.collect("wonju", client, "fake")
+            self.assertEqual(len(requests), sends)
+            self.assertIn(f"cooldowns={cooldowns} ", client.tago_diagnostic("wonju"))
+            self.assertEqual(providers.error_diagnostic(raised.exception),
+                             f"TAGO99 (stops {done}/{prior + 3}) [{limit}]")
+
+    def test_bulk_tago_recovery_has_no_further_transport_or_provider_retries(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        roster = page({"routeid": "R"})
+        client, requests = scripted_client(roster, unknown, unknown, unknown,
+                                           {"response": {"header": {"resultCode": "04"}}})
+        with self.assertRaises((ValueError, OSError)) as raised:
+            providers.collect("wonju", client, "fake")
+        self.assertEqual(len(requests), 5)
+        self.assertIn("cooldowns=1 recovered=0 ", client.tago_diagnostic("wonju"))
+        self.assertEqual(providers.error_diagnostic(raised.exception), "TAGO04 (stops 0/1)")
+
+    def test_no_extended_recovery_for_nonbulk_or_denied_responses(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        roster = page({"routeid": "R"})
+        for route in (None, "R"):
+            client, requests = scripted_client(unknown, unknown, unknown)
+            with self.assertRaises(ValueError) as failure:
+                providers.tago_rows("wonju", client, "fake", route)
+            self.assertEqual(len(requests), 3)
+            self.assertEqual(providers.error_diagnostic(failure.exception), "TAGO99 [PageLimit]")
+        for code in ("22", "23", "30", "099", 99.0):
+            with self.subTest(code=code):
+                other = {"response": {"header": {"resultCode": code}}}
+                client, requests = scripted_client(roster, unknown, unknown, other, page([], 0))
+                with self.assertRaises(ValueError):
+                    providers.collect("wonju", client, "fake")
+                self.assertEqual(len(requests), 4)
+
+    def test_http429_blocks_extended_recovery_even_if_followed_by_99(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        limited = HTTPError("", 429, "private", {"Retry-After": "30"}, BytesIO())
+        client, requests = scripted_client(limited, unknown, unknown, page({"routeid": "R"}))
+        with self.assertRaises(ValueError) as raised:
+            providers.collect("wonju", client, "private")
+        self.assertEqual(requests, [("1", 0), ("1", 30), ("1", 31)])
+        self.assertEqual(providers.error_diagnostic(raised.exception), "TAGO99 (list 0/0) [PageLimit]")
+        self.assertEqual(client.tago_diagnostic("wonju"),
+                         "sends=3 retry99=1 cooldowns=0 recovered=0 last=HTTP429/TAGO99/TAGO99")
+
+    def test_99_recovery_stops_immediately_on_denial_or_untrusted_result(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        for event, expected in [
+            (dict(unknown, OpenAPI_ServiceResponse={}), "TAGOPortal"),
+            ({"response": {"header": {"resultCode": "23"}}}, "TAGOQuota"),
+            ({"response": {"header": {"resultCode": 30}}}, "TAGOAccess"),
+            (HTTPError("", 403, "private", {}, BytesIO()), "HTTP403"),
+            (HTTPError("", 429, "private", {"Retry-After": "15"}, BytesIO()), "HTTP429"),
+            (ssl.SSLCertVerificationError("private"), "TLSVerification"),
+            (TimeoutError("private"), "TimeoutRequest"),
+        ]:
+            with self.subTest(expected=expected):
+                client, requests = scripted_client(unknown, unknown, unknown, event, page({"routeid": "R"}))
+                with self.assertRaises((OSError, ValueError)):
+                    providers.collect("wonju", client, "private")
+                self.assertEqual(len(requests), 4)
+                self.assertEqual(client.tago_diagnostic("wonju"),
+                                 "sends=4 retry99=3 cooldowns=1 recovered=0 last=TAGO99/TAGO99/TAGO99/" + expected)
 
     def test_tago_99_retries_only_failed_stop_page_for_each_city(self):
         unknown = {"response": {"header": {"resultCode": "99"}}}
@@ -220,9 +358,9 @@ class ProviderTests(unittest.TestCase):
         unknown = {"response": {"header": {"resultCode": "99"}}}
         first = page([{"routeid": str(i)} for i in range(300)], total=301)
         for payloads, pages, reason in [
-            ([unknown] * 3, ["1", "1", "1"], "PageLimit"),
+            ([unknown] * 6, ["1"] * 6, "RecoveryFailed"),
             ([unknown, unknown, first, unknown], ["1", "1", "1", "2"], "RosterLimit"),
-            ([{"response": {"header": {"resultCode": "04"}}}, unknown, unknown], ["1", "1", "1"], "PageLimit"),
+            ([{"response": {"header": {"resultCode": "04"}}}] + [unknown] * 5, ["1"] * 6, "RecoveryFailed"),
         ]:
             client, requests = scripted_client(*payloads)
             with self.assertRaises(ValueError) as raised:

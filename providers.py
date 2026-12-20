@@ -26,8 +26,10 @@ TAGO_STOPS = TAGO_BASE + "getRouteAcctoThrghSttnList"
 
 _Reason = Enum("_Reason", "HTTP403 HTTP429 HTTP4xx HTTP5xx HTTPError TLSVerification TLSFailure "
                          "Timeout DNS Network NonJSON TAGO04 TAGO99 TAGOQuota TAGOAccess "
-                         "TAGOPortal TAGORejected InvalidPayload")
-_Limit = Enum("_Limit", "PageLimit RouteLimit RosterLimit CityBudget")
+                         "TAGOPortal TAGORejected InvalidPayload TimeoutRequest TimeoutHeaders TimeoutBody OK")
+_Limit = Enum("_Limit", "PageLimit RouteLimit RosterLimit CityBudget RecoveryFailed RecoveryLimit")
+_COOLDOWNS = (15, 60, 180)
+_MAX_CITY_COOLDOWNS = 6
 
 
 def error_diagnostic(exc) -> str | None:
@@ -70,13 +72,67 @@ def _tago_reason(code, portal=False):
         return _Reason.TAGOAccess
     if portal:
         return _Reason.TAGOPortal
-    if code in ("99", 99):
+    if code in ("00", "0000"):
+        return _Reason.OK
+    if type(code) in (str, int) and code in ("99", 99):
         return _Reason.TAGO99
     return _Reason.TAGO04 if code == "04" else _Reason.TAGORejected
 
 
+def _portal_reason(result):
+    portal = result["OpenAPI_ServiceResponse"]
+    header = portal.get("cmmMsgHeader") if isinstance(portal, dict) else None
+    code = header.get("returnReasonCode") if isinstance(header, dict) else None
+    return _tago_reason(code, portal=True)
+
+
 class TagoStopError99(ValueError):
     """A stop page still failed after the allowed recovery attempts."""
+
+
+class _TagoCity:
+    """One city's budgets and bounded, sanitized transmission diagnostics."""
+
+    def __init__(self):
+        self.sends = self.retry99 = self.cooldowns = self.recovered = 0
+        self.last = ()
+        self.route_retries = {}
+        self.valid_stop_pages = set()
+
+    def record(self, history):
+        self.sends += 1
+        if len(history) > 1 or history[-1] != _Reason.OK:
+            self.last = tuple(history)
+        if len(history) > 3 and history[-1] == _Reason.OK:
+            self.recovered += 1
+
+    def reserve_99(self, route, history, bulk):
+        # The roster (route=None) and each route share two short retries across
+        # their pages. Longer waits have a separate cap but also cost city credit.
+        used = self.route_retries.get(route, 0)
+        budget = min(32, 8 + len(self.valid_stop_pages) // 8)
+        step = len(history) - 3
+        if step >= len(_COOLDOWNS):
+            limit = _Limit.RecoveryFailed
+        elif step >= 0 and (not bulk or _Reason.HTTP429 in history):
+            limit = _Limit.PageLimit
+        elif self.retry99 >= budget:
+            limit = _Limit.CityBudget
+        elif step >= 0:
+            if self.cooldowns < _MAX_CITY_COOLDOWNS:
+                self.cooldowns += 1
+                self.retry99 += 1
+                return _COOLDOWNS[step]
+            limit = _Limit.RecoveryLimit
+        elif used >= 2:
+            limit = _Limit.RouteLimit if route else _Limit.RosterLimit
+        else:
+            self.route_retries[route] = used + 1
+            self.retry99 += 1
+            return 2 ** used
+        error = TagoStopError99() if route else ValueError("TAGO error")
+        error._tago_limit = limit
+        raise _mark(error, _Reason.TAGO99)
 
 
 class TLSFailure(OSError):
@@ -112,9 +168,13 @@ class Client:
         self.wall_clock = wall_clock
         self.ready = 0
         self.host_ready = {}
-        self.city_retries = {}
-        self.route_retries = {}
-        self.valid_stop_pages = {code: set() for code in TAGO.values()}
+        self._cities = {code: _TagoCity() for code in TAGO.values()}
+
+    def tago_diagnostic(self, city):
+        state = self._cities[TAGO[city]]
+        last = "/".join(reason.name for reason in state.last) or "-"
+        return (f"sends={state.sends} retry99={state.retry99} cooldowns={state.cooldowns} "
+                f"recovered={state.recovered} last={last}")
 
     def close(self):
         if self._tago is not None:
@@ -132,6 +192,7 @@ class Client:
             self._tago = HTTPSConnection("apis.data.go.kr", timeout=timeout)
         try:
             self._tago.request("GET", request.selector, headers=dict(request.header_items()))
+            self._timeout_stage = _Reason.TimeoutHeaders
             with self._tago.getresponse() as response:
                 if response.status != 200:
                     raise HTTPError("", response.status, "TAGO HTTP error", response.headers, response)
@@ -140,63 +201,55 @@ class Client:
             self.close()
             raise
 
-    def __call__(self, url, params, headers):
+    def _read_json(self, request):
+        # The client is serial: a timeout before request() returns includes
+        # connection establishment, TLS negotiation and sending the request.
+        self._timeout_stage = _Reason.TimeoutRequest
+        with self.send(request, timeout=20) as response:
+            if response.status != 200:
+                raise _mark(ValueError("unexpected HTTP status"), _http_reason(response.status))
+            self._timeout_stage = _Reason.TimeoutBody
+            body = response.read(8_000_001)
+        if len(body) > 8_000_000:
+            raise ValueError("oversize response")
+        try:
+            result = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            reason = _Reason.NonJSON
+            if request.full_url.startswith(TAGO_BASE) and b"<OpenAPI_ServiceResponse" in body[:8192]:
+                code = re.search(rb"<returnReasonCode>\s*([0-9]{1,4})\s*</returnReasonCode>", body[:8192])
+                reason = _tago_reason(code[1].decode() if code else None, portal=True)
+            raise _mark(exc, reason)
+        if not isinstance(result, dict):
+            raise ValueError("invalid response")
+        return result
+
+    def __call__(self, url, params, headers, *, bulk_city=None):
         host = urlsplit(url).hostname
         if self.host_ready.get(host, 0) > self.clock():
             raise _mark(OSError("host rate limited"), _Reason.HTTP429)
         request = Request(url + ("?" + urlencode(params) if params else ""), headers=headers)
+        state = None
+        if url in (TAGO_ROUTES, TAGO_STOPS) and isinstance(params, dict):
+            city = params.get("cityCode")
+            route = params.get("routeId")
+            if (url == TAGO_ROUTES and "routeId" not in params) or (url == TAGO_STOPS and route):
+                state = self._cities.get(city)
+        history = []
         retry_at = 0
-        for attempt in range(3):
+        for attempt in range(3 + len(_COOLDOWNS)):
             self.sleep(max(0, max(self.ready, retry_at, self.host_ready.get(host, 0)) - self.clock()))
             self.ready = self.clock() + 0.5
+            last = _Reason.InvalidPayload
             try:
-                with self.send(request, timeout=20) as response:
-                    if response.status != 200:
-                        raise _mark(ValueError("unexpected HTTP status"), _http_reason(response.status))
-                    body = response.read(8_000_001)
-                if len(body) > 8_000_000:
-                    raise ValueError("oversize response")
-                try:
-                    result = json.loads(body)
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                    last = _Reason.NonJSON
-                    if url.startswith(TAGO_BASE) and b"<OpenAPI_ServiceResponse" in body[:8192]:
-                        code = re.search(rb"<returnReasonCode>\s*([0-9]{1,4})\s*</returnReasonCode>", body[:8192])
-                        last = _tago_reason(code[1].decode() if code else None, portal=True)
-                    raise _mark(exc, last)
-                if not isinstance(result, dict):
-                    raise ValueError("invalid response")
-                # TAGO can signal temporary service errors even on HTTP 200.
+                result = self._read_json(request)
                 if "OpenAPI_ServiceResponse" in result:
+                    last = _portal_reason(result)
                     return result
                 code = result.get("response", {}).get("header", {}).get("resultCode")
-                if url in (TAGO_ROUTES, TAGO_STOPS) and code in ("99", 99):
-                    city = params.get("cityCode")
-                    if city not in TAGO.values() or (url == TAGO_ROUTES and "routeId" in params):
-                        return result
-                    # The roster shares the city's budget but has its own two retries across pages.
-                    route = (city, params.get("routeId"))
-                    used = self.route_retries.get(route, 0)
-                    total = self.city_retries.get(city, 0)
-                    if url == TAGO_STOPS and not route[1]:
-                        return result
-                    budget = min(32, 8 + len(self.valid_stop_pages[city]) // 8)
-                    if attempt == 2 or used >= 2 or total >= budget:
-                        error = TagoStopError99() if url == TAGO_STOPS else ValueError("TAGO error")
-                        if attempt == 2:
-                            error._tago_limit = _Limit.PageLimit
-                        elif used >= 2:
-                            error._tago_limit = _Limit.RouteLimit if route[1] else _Limit.RosterLimit
-                        else:
-                            error._tago_limit = _Limit.CityBudget
-                        raise _mark(error, _Reason.TAGO99)
-                    self.route_retries[route] = used + 1
-                    self.city_retries[city] = total + 1
-                    retry_at = self.clock() + 2 ** used
-                    continue
-                if code != "04":
+                last = _tago_reason(code)
+                if last != _Reason.TAGO04 and not (state and last == _Reason.TAGO99):
                     return result
-                last = _Reason.TAGO04
             except HTTPError as exc:
                 exc.close()
                 last = _http_reason(exc.code)
@@ -215,7 +268,25 @@ class Client:
                     raise _mark(TLSFailure("TLS connection failed"), last) from None
                 last = (_Reason.Timeout if isinstance(reason, TimeoutError) else
                         _Reason.DNS if isinstance(reason, socket.gaierror) else _Reason.Network)
-            retry_at = self.clock() + 2 ** attempt
+            except ValueError as exc:
+                reason = getattr(exc, "_provider_reason", None)
+                if isinstance(reason, _Reason):
+                    last = reason
+                raise
+            finally:
+                if state:
+                    history.append(self._timeout_stage if last == _Reason.Timeout else last)
+                    state.record(history)
+
+            if last == _Reason.TAGO99:
+                delay = state.reserve_99(route, history, bulk=TAGO.get(bulk_city) == city)
+                if attempt >= 2:
+                    self.close()  # Release the keep-alive socket before each long wait.
+            elif attempt >= 2:
+                break  # Only another exact 99 can extend a bulk recovery.
+            else:
+                delay = 2 ** attempt
+            retry_at = self.clock() + delay
         raise _mark(OSError("retry limit"), last)
 
 
@@ -326,7 +397,7 @@ def bis_stops(city, route, items):
                    *coordinate(row, bis=True))
 
 
-def tago_rows(city, fetch, key, route=None):
+def tago_rows(city, fetch, key, route=None, *, bulk=False):
     if not key:
         raise ValueError("no service key")
     url = TAGO_ROUTES if route is None else TAGO_STOPS
@@ -335,14 +406,12 @@ def tago_rows(city, fetch, key, route=None):
         params["routeId"] = route
     result = []
     total = None
+    options = {"bulk_city": city} if bulk and isinstance(fetch, Client) else {}
     for n in range(1, 21):
-        obj = fetch(url, dict(params, pageNo=n), {"Accept": "application/json"})
+        obj = fetch(url, dict(params, pageNo=n), {"Accept": "application/json"}, **options)
         response = obj.get("response", {})
         if "OpenAPI_ServiceResponse" in obj:
-            portal = obj["OpenAPI_ServiceResponse"]
-            header = portal.get("cmmMsgHeader") if isinstance(portal, dict) else None
-            code = header.get("returnReasonCode") if isinstance(header, dict) else None
-            raise _mark(ValueError("TAGO error"), _tago_reason(code, portal=True))
+            raise _mark(ValueError("TAGO error"), _portal_reason(obj))
         code = response.get("header", {}).get("resultCode")
         if code not in ("00", "0000"):
             raise _mark(ValueError("TAGO error"), _tago_reason(code))
@@ -365,7 +434,7 @@ def tago_rows(city, fetch, key, route=None):
             raise ValueError("incomplete page")
         if route and isinstance(fetch, Client):
             # Only complete, validated stop pages earn credit. Saturate after 24 increments.
-            pages = fetch.valid_stop_pages[TAGO[city]]
+            pages = fetch._cities[TAGO[city]].valid_stop_pages
             if len(pages) < 24 * 8:
                 pages.add((route, n))
         result.extend(chunk)
@@ -415,7 +484,7 @@ def collect(city, fetch, key=None):
         if city in BIS:
             roster = list(bis_routes(city, bis_rows(city, fetch)))
         else:
-            roster = list(tago_routes(city, tago_rows(city, fetch, key)))
+            roster = list(tago_routes(city, tago_rows(city, fetch, key, bulk=True)))
         if not roster or len({r.id for r in roster}) != len(roster):
             raise ValueError("empty or duplicate roster")
         if city in BIS:
@@ -425,7 +494,7 @@ def collect(city, fetch, key=None):
             if city in BIS:
                 items = list(bis_stops(city, r.id, bis_rows(city, fetch, r.id)))
             else:
-                items = tago_stops(city, r.id, tago_rows(city, fetch, key, r.id))
+                items = tago_stops(city, r.id, tago_rows(city, fetch, key, r.id, bulk=True))
             if len({(s.variant, s.sequence) for s in items}) != len(items):
                 raise ValueError("duplicate stop position")
             stops[r.id] = items

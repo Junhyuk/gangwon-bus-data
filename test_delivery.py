@@ -67,12 +67,31 @@ class DeliveryTests(unittest.TestCase):
              patch("delivery.__file__", str(self.root / "delivery.py")), \
              patch("delivery.collect", side_effect=lambda city, *_: source(city)), \
              patch("delivery.run", offline_command), patch("time.time", return_value=epoch), \
-             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+             redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
             try:
                 code = delivery.main()
             except SystemExit as exc:
                 code = exc.code
+        self.safe_log = output.getvalue()
         return code, json.loads(pointer.read_text()), summary.read_text() if summary.exists() else ""
+
+    def test_aggregate_logs_report_tago_transport_only_for_attempted_cities(self):
+        def fail_one(city):
+            if city == "wonju":
+                raise TimeoutError("private-url")
+            return sample()
+
+        code, _, _ = self.scheduled_run({}, fail_one, check=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.safe_log.count("transport sends="), 3)
+        self.assertIn("wonju: transport sends=0", self.safe_log)
+        self.assertNotIn("private-url", self.safe_log)
+        self.assertNotIn("transport", (self.root / "checks.json").read_text())
+        code, _, _ = self.scheduled_run({}, lambda _: sample(), retry=True, manual=True, epoch=300)
+        self.assertEqual(code, 0)
+        self.assertEqual(self.safe_log.count("transport sends="), 1)
+        self.assertIn("wonju: transport sends=0", self.safe_log)
+        self.assertNotIn("taebaek: transport", self.safe_log)
 
     def test_retry_failed_preserves_prior_checks_and_retries_remaining_only(self):
         def first(city):
