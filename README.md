@@ -1,15 +1,22 @@
 # 강원 버스 정적 카탈로그
 
-별도 저장소 `Junhyuk/gangwon-bus-data`의 루트용 프로젝트입니다. Python 3.10+ 표준 라이브러리를 사용합니다. 차량 위치, 도착 예정 시간, 시간표, 사용자·기기 데이터는 수집하지 않습니다.
+별도 저장소 `Junhyuk/gangwon-bus-data`의 루트용 프로젝트입니다. Python 3.10+ 표준 라이브러리를 사용합니다. 노선·정류장 및 강릉 첫차·막차만 수집하며, 차량 위치, 실시간 도착 예정 시간, 사용자·기기 데이터는 수집하지 않습니다.
 
 ## 자료 출처 및 이용 안내
 
 노선 및 경유 정류장 원자료를 정렬·정규화하여 도시별 SQLite로 가공한 비공식 자료입니다. 실시간 차량·도착 정보는 포함하지 않습니다. 재사용 시 해당 원자료의 출처와 가공 사실을 밝혀 주세요.
 
-- 강릉: [강릉시 버스정보시스템](https://bis.gn.go.kr/)
+- 강릉: [강릉시 버스정보시스템](https://bis.gn.go.kr/) · [공식 배차시간표](https://bis.gn.go.kr/schedule)
 - 삼척: [삼척시 버스정보시스템](https://samcheokbis.busrang.com/bis/)
 - 속초: [속초시 버스정보시스템](https://bis.sokcho.go.kr/)
 - 원주·태백·춘천: [국토교통부 (TAGO) 버스노선정보 · 공공데이터포털](https://www.data.go.kr/data/15098529/openapi.do)
+
+## 강릉 첫차·막차
+
+- 같은 화·금 15:00 KST 워크플로에서 노선 작업 후 별도 `timetable` job으로 실행합니다. 수동 검증은 `schedule-smoke`(공개 안 함), 최초/수동 배포는 `schedule-publish`입니다. 배포 시 `BIS_GANGNEUNG_ENABLED`, `CATALOG_RELEASE_ENABLED`가 모두 필요합니다. 다른 도시의 데이터나 TAGO 키를 쓰지 않습니다.
+- iOS 강릉 BIS 코드처럼 평일 `/schedule`의 시간표 링크와 다운로드 링크를 대조합니다. `/schedule/request`의 방학·토요일·일요일 자료는 평일 노선 ID, 회사, 번호, 기·종점과 대조해 강릉만 남깁니다. 요일별로 미제공인 시간을 다른 날 값으로 채우지 않습니다. 주석이 있는 시각은 원문 의미를 유지합니다.
+- [gangneung-schedule.json](https://raw.githubusercontent.com/Junhyuk/gangwon-bus-data/main/gangneung-schedule.json)의 `tag` → `https://github.com/Junhyuk/gangwon-bus-data/releases/download/{tag}/gangneung-schedule.sqlite`. SQLite user_version=1, `schedule(day, position, route_id, number, company_id, start_name, end_name, first_bus, last_bus)` 한 테이블입니다. `week/vacation/sat/sun`별 0부터 시작하는 순서를 보존합니다.
+- 상태는 `initial/changed/unchanged`이고 확인·변경 시각 `verified_at/changed_at`은 UTC epoch 초입니다. 내용이 같으면 새 파일을 만들지 않습니다. 앱은 마지막 실행의 상태만 보지 않고 로컬과 `content_sha256`을 비교합니다. 시간표 검증 실패 시 기존 포인터와 자료를 보존합니다. 시간표가 없는 BIS 노선도 원래 도시 DB에 남습니다.
 
 ## 오프라인 검증
 

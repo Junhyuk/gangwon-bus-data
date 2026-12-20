@@ -8,7 +8,7 @@ name: Gangwon static catalogs
         type: choice
         description: Only publish after redistribution approval and successful smoke
         default: offline
-        options: [offline, probe, smoke, check, retry-failed, publish]
+        options: [offline, probe, smoke, check, retry-failed, publish, schedule-smoke, schedule-publish]
 
 concurrency:
   group: catalog-${{ github.ref }}
@@ -35,7 +35,10 @@ jobs:
            vars.CATALOG_RELEASE_ENABLED != 'true') ||
           ((inputs.mode == 'check' || inputs.mode == 'probe' || inputs.mode == 'retry-failed') &&
            vars.CATALOG_COLLECTION_ENABLED != 'true') ||
-          (inputs.mode == 'publish' && vars.CATALOG_RELEASE_ENABLED != 'true')
+          (inputs.mode == 'publish' && vars.CATALOG_RELEASE_ENABLED != 'true') ||
+          ((inputs.mode == 'schedule-smoke' || inputs.mode == 'schedule-publish') &&
+           (vars.BIS_GANGNEUNG_ENABLED != 'true' ||
+            (inputs.mode == 'schedule-publish' && vars.CATALOG_RELEASE_ENABLED != 'true')))
         run: |
           echo '### Offline only: requested operation disabled' >> "$GITHUB_STEP_SUMMARY"
           echo 'For aggregate checks only, confirm automatic collection rights and set `CATALOG_COLLECTION_ENABLED=true`.' >> "$GITHUB_STEP_SUMMARY"
@@ -130,3 +133,41 @@ jobs:
             smoke) python3 -B delivery.py ;;
             *) exit 1 ;;
           esac
+
+  timetable:
+    # Serialize pointer writes. A failed city must not suppress a valid Gangneung timetable.
+    needs: [offline, collect]
+    if: >-
+      !cancelled() && needs.offline.result == 'success' &&
+      github.repository == 'Junhyuk/gangwon-bus-data' &&
+      github.ref == 'refs/heads/main' && vars.BIS_GANGNEUNG_ENABLED == 'true' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'schedule-smoke') ||
+       ((github.event_name == 'schedule' || inputs.mode == 'schedule-publish') &&
+        vars.CATALOG_RELEASE_ENABLED == 'true'))
+    runs-on: macos-15
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: ${{ inputs.mode != 'schedule-smoke' }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Check the Gangneung schedule without publishing
+        if: inputs.mode == 'schedule-smoke'
+        run: python3 -B schedule_delivery.py
+      - name: Publish the verified Gangneung timetable
+        if: github.event_name == 'schedule' || inputs.mode == 'schedule-publish'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CATALOG_MODE: publish
+          CATALOG_RELEASE_ENABLED: ${{ vars.CATALOG_RELEASE_ENABLED }}
+          BIS_GANGNEUNG_ENABLED: ${{ vars.BIS_GANGNEUNG_ENABLED }}
+        run: |
+          git fetch --no-tags origin refs/heads/main
+          # Only take data-pointer commits produced after this workflow started.
+          git diff --exit-code --quiet HEAD FETCH_HEAD -- . ':(exclude)latest.json' ':(exclude)checks.json' ':(exclude)history/**'
+          git merge --ff-only FETCH_HEAD
+          python3 -B schedule_delivery.py --publish
