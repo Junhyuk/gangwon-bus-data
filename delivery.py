@@ -17,6 +17,14 @@ from catalog import (Catalog, MAX_BYTES, MAX_OCCURRENCES, MAX_ROUTES, NAMESPACES
 from providers import BIS, TAGO, Client, TLSFailure, TagoStopError99, collect, error_diagnostic
 
 REPO = "Junhyuk/gangwon-bus-data"
+ATTRIBUTION = """자료 출처 및 이용 안내
+
+노선 및 경유 정류장 원자료를 정렬·정규화하여 도시별 SQLite로 가공한 비공식 자료입니다. 실시간 차량·도착 정보는 포함하지 않습니다. 재사용 시 해당 원자료의 출처와 가공 사실을 밝혀 주세요.
+
+- 강릉: [강릉시 버스정보시스템](https://bis.gn.go.kr/)
+- 삼척: [삼척시 버스정보시스템](https://samcheokbis.busrang.com/bis/)
+- 속초: [속초시 버스정보시스템](https://bis.sokcho.go.kr/)
+- 원주·태백·춘천: [국토교통부 (TAGO) 버스노선정보 · 공공데이터포털](https://www.data.go.kr/data/15098529/openapi.do)"""
 
 
 def error_category(exc):
@@ -221,7 +229,7 @@ def publish(root, folder, manifest, changes, epoch):
         assets = [str(folder / f"{city}.sqlite") for city in sorted(changes)]
         run(root, "gh", "release", "create", version, *assets, "--repo", REPO,
             "--target", os.getenv("GITHUB_SHA", "main"), "--title", version,
-            "--notes", "Static bus catalog v1: " + ", ".join(sorted(changes)))
+            "--notes", "Static bus catalog v1: " + ", ".join(sorted(changes)) + "\n\n" + ATTRIBUTION)
         history = root / "history"
         history.mkdir(exist_ok=True)
         filename = f"history/{version}.json"

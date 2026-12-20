@@ -542,6 +542,11 @@ class DeliveryTests(unittest.TestCase):
         with patch("subprocess.run", run):
             delivery.publish(self.root, self.assets, self.manifest, changes, 100)
         self.assertEqual(events[0][:3], ["gh", "release", "create"])
+        notes = events[0][events[0].index("--notes") + 1]
+        for source in ("bis.gn.go.kr", "samcheokbis.busrang.com", "bis.sokcho.go.kr",
+                       "www.data.go.kr/data/15098529", "가공", "출처"):
+            self.assertIn(source, notes)
+        self.assertNotIn("serviceKey", notes)
         self.assertEqual(events[-1][:2], ["git", "push"])
         self.assertNotIn("example", str(events))
         manifest = json.loads((self.root / "latest.json").read_text())
