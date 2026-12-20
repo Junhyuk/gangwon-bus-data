@@ -1,4 +1,5 @@
 import json
+import socket
 import ssl
 import unittest
 from io import BytesIO
@@ -34,6 +35,69 @@ def scripted_client(*payloads):
 
 
 class ProviderTests(unittest.TestCase):
+    def test_transport_reports_final_cause_without_urls_and_preserves_limits(self):
+        for event, expected, count in [
+            (403, "HTTP403", 1), (404, "HTTP4xx", 1), (503, "HTTP5xx", 3), (429, "HTTP429", 1),
+            (TimeoutError, "Timeout", 3), (socket.gaierror, "DNS", 3), (ConnectionError, "Network", 3),
+            (ssl.SSLCertVerificationError, "TLSVerification", 1), (ssl.SSLError, "TLSFailure", 1),
+        ]:
+            with self.subTest(event=event):
+                calls = []
+                def send(req, timeout):
+                    calls.append(1)
+                    if isinstance(event, int):
+                        raise HTTPError(req.full_url, event, "private", {"Retry-After": "7200"}, BytesIO())
+                    if len(calls) == 1 and count > 1:
+                        raise URLError(ConnectionError("private"))
+                    raise URLError(event(req.full_url))
+                client = providers.Client(send, lambda: 0, lambda _: None)
+                with self.assertRaises(OSError) as failure:
+                    providers.collect("samcheok", client)
+                self.assertEqual(len(calls), count)
+                self.assertEqual(providers.error_diagnostic(failure.exception), expected + " (list 0/0)")
+
+    def test_tago_diagnostic_counts_only_finished_routes_and_redacts_provider_messages(self):
+        roster = page([{"routeid": "secret-A", "routeno": 1}, {"routeid": "secret-B", "routeno": 2}], 2)
+        for code, token, count in [("04", "TAGO04", 3), ("99", "TAGO99", 3),
+                                   ("22", "TAGOQuota", 1), ("31", "TAGOAccess", 1),
+                                   ("secret", "TAGORejected", 1), (None, "TAGOPortal", 1)]:
+            with self.subTest(code=code):
+                failure = ({"response": {"header": {"resultCode": code, "resultMsg": "private"}}}
+                           if code else {"OpenAPI_ServiceResponse": {"cmmMsgHeader": {"returnReasonCode": "secret"}}})
+                client, requests = scripted_client(roster, page([], 0), *([failure] * count))
+                with self.assertRaises((OSError, ValueError)) as raised:
+                    providers.collect("wonju", client, "fake")
+                self.assertEqual(len(requests), count + 2)
+                self.assertEqual(providers.error_diagnostic(raised.exception), token + " (stops 1/2)")
+
+    def test_non_json_html_and_portal_are_diagnosed_without_body(self):
+        for body, expected in [(b"<html>private</html>", "NonJSON"),
+                               (b"<OpenAPI_ServiceResponse>private</OpenAPI_ServiceResponse>", "TAGOPortal")]:
+            def send(req, timeout):
+                result = BytesIO(body)
+                result.status = 200
+                return result
+            with self.assertRaises(ValueError) as raised:
+                providers.tago_rows("taebaek", providers.Client(send), "private")
+            self.assertEqual(providers.error_diagnostic(raised.exception), expected)
+
+    def test_invalid_data_progress_does_not_expose_arbitrary_exception_text(self):
+        self.assertIsNone(providers.error_diagnostic(ValueError("secret")))
+        roster = {"list": [{"routeId": "private", "routeNm": "X"}]}
+        with self.assertRaises(ValueError) as raised:
+            providers.collect("samcheok", responses(roster, {}))
+        self.assertEqual(providers.error_diagnostic(raised.exception), "InvalidPayload (stops 0/1)")
+
+    def test_diagnostic_rejects_unsafe_progress(self):
+        with self.assertRaises(ValueError) as raised:
+            providers.collect("samcheok", responses({}))
+        failure = raised.exception
+        for progress in [(0, 10001), (1, 0), (-1, 0), ("private", 2), (True, 1), (0,), [0, 1]]:
+            failure._provider_progress = progress
+            self.assertEqual(providers.error_diagnostic(failure), "InvalidPayload")
+        failure._provider_progress = (9999, 10000)
+        self.assertEqual(providers.error_diagnostic(failure), "InvalidPayload (stops 9999/10000)")
+
     def test_tago_99_retries_only_failed_stop_page_for_each_city(self):
         unknown = {"response": {"header": {"resultCode": "99"}}}
         for city in ("wonju", "taebaek", "chuncheon"):

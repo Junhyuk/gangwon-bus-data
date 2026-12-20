@@ -3,22 +3,71 @@
 import json
 import math
 import re
+import socket
 import ssl
 import time
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from enum import Enum
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from catalog import Catalog, Route, Stop
+from catalog import Catalog, MAX_ROUTES, Route, Stop
 
 BIS = {"gangneung": "https://bis.gn.go.kr", "samcheok": "https://www.samcheok.go.kr/bis",
        "sokcho": "https://bis.sokcho.go.kr"}
 TAGO = {"wonju": "32020", "taebaek": "32050", "chuncheon": "32010"}
 TAGO_BASE = "https://apis.data.go.kr/1613000/BusRouteInfoInqireService/"
 TAGO_STOPS = TAGO_BASE + "getRouteAcctoThrghSttnList"
+
+_Reason = Enum("_Reason", "HTTP403 HTTP429 HTTP4xx HTTP5xx HTTPError TLSVerification TLSFailure "
+                         "Timeout DNS Network NonJSON TAGO04 TAGO99 TAGOQuota TAGOAccess "
+                         "TAGOPortal TAGORejected InvalidPayload")
+
+
+def error_diagnostic(exc) -> str | None:
+    """Emit only a fixed category and optional completed/total route counts."""
+    reason = getattr(exc, "_provider_reason", None)
+    if not isinstance(reason, _Reason):
+        return None
+    progress = getattr(exc, "_provider_progress", None)
+    if (type(progress) is not tuple or len(progress) != 2
+            or not all(type(n) is int for n in progress)
+            or not 0 <= progress[0] <= progress[1] <= MAX_ROUTES):
+        return reason.name
+    done, total = progress
+    return f"{reason.name} ({'stops' if total else 'list'} {done}/{total})"
+
+
+def _mark(exc, reason):
+    exc._provider_reason = reason
+    return exc
+
+
+def _http_reason(status):
+    if status == 403:
+        return _Reason.HTTP403
+    if status == 429:
+        return _Reason.HTTP429
+    if 400 <= status < 500:
+        return _Reason.HTTP4xx
+    if 500 <= status < 600:
+        return _Reason.HTTP5xx
+    return _Reason.HTTPError
+
+
+def _tago_reason(code, portal=False):
+    if code in ("22", "23", 22, 23):
+        return _Reason.TAGOQuota
+    if code in ("20", "30", "31", "32", "33", 20, 30, 31, 32, 33):
+        return _Reason.TAGOAccess
+    if portal:
+        return _Reason.TAGOPortal
+    if code in ("99", 99):
+        return _Reason.TAGO99
+    return _Reason.TAGO04 if code == "04" else _Reason.TAGORejected
 
 
 class TagoStopError99(ValueError):
@@ -62,7 +111,7 @@ class Client:
     def __call__(self, url, params, headers):
         host = urlsplit(url).hostname
         if self.host_ready.get(host, 0) > self.clock():
-            raise OSError("host rate limited")
+            raise _mark(OSError("host rate limited"), _Reason.HTTP429)
         request = Request(url + ("?" + urlencode(params) if params else ""), headers=headers)
         retry_at = 0
         for attempt in range(3):
@@ -71,11 +120,18 @@ class Client:
             try:
                 with self.send(request, timeout=20) as response:
                     if response.status != 200:
-                        raise ValueError("unexpected HTTP status")
+                        raise _mark(ValueError("unexpected HTTP status"), _http_reason(response.status))
                     body = response.read(8_000_001)
                 if len(body) > 8_000_000:
                     raise ValueError("oversize response")
-                result = json.loads(body)
+                try:
+                    result = json.loads(body)
+                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    last = _Reason.NonJSON
+                    if url.startswith(TAGO_BASE) and b"<OpenAPI_ServiceResponse" in body[:8192]:
+                        code = re.search(rb"<returnReasonCode>\s*([0-9]{1,4})\s*</returnReasonCode>", body[:8192])
+                        last = _tago_reason(code[1].decode() if code else None, portal=True)
+                    raise _mark(exc, last)
                 if not isinstance(result, dict):
                     raise ValueError("invalid response")
                 # TAGO can signal temporary service errors even on HTTP 200.
@@ -89,28 +145,34 @@ class Client:
                     total = self.city_retries.get(city, 0)
                     if (city not in TAGO.values() or not route[1] or attempt == 2
                             or used >= 2 or total >= 8):
-                        raise TagoStopError99()
+                        raise _mark(TagoStopError99(), _Reason.TAGO99)
                     self.route_retries[route] = used + 1
                     self.city_retries[city] = total + 1
                     retry_at = self.clock() + 2 ** used
                     continue
                 if code != "04":
                     return result
+                last = _Reason.TAGO04
             except HTTPError as exc:
                 exc.close()
+                last = _http_reason(exc.code)
                 if exc.code == 429:
                     delay = retry_after(exc.headers.get("Retry-After", ""), self.wall_clock())
                     self.host_ready[host] = self.clock() + delay
                     if delay > 60:
-                        raise OSError("host rate limited") from None
+                        raise _mark(OSError("host rate limited"), last) from None
                 elif exc.code not in {408, 500, 502, 503, 504}:
-                    raise
+                    raise _mark(exc, last)
             except (OSError, HTTPException) as exc:
                 reason = exc.reason if isinstance(exc, URLError) else exc
                 if isinstance(reason, ssl.SSLError):
-                    raise TLSFailure("TLS connection failed") from None
+                    last = (_Reason.TLSVerification if isinstance(reason, ssl.SSLCertVerificationError)
+                            else _Reason.TLSFailure)
+                    raise _mark(TLSFailure("TLS connection failed"), last) from None
+                last = (_Reason.Timeout if isinstance(reason, TimeoutError) else
+                        _Reason.DNS if isinstance(reason, socket.gaierror) else _Reason.Network)
             retry_at = self.clock() + 2 ** attempt
-        raise OSError("retry limit")
+        raise _mark(OSError("retry limit"), last)
 
 
 def field(row, *keys):
@@ -232,8 +294,14 @@ def tago_rows(city, fetch, key, route=None):
     for n in range(1, 21):
         obj = fetch(url, dict(params, pageNo=n), {"Accept": "application/json"})
         response = obj.get("response", {})
-        if "OpenAPI_ServiceResponse" in obj or response.get("header", {}).get("resultCode") not in ("00", "0000"):
-            raise ValueError("TAGO error")
+        if "OpenAPI_ServiceResponse" in obj:
+            portal = obj["OpenAPI_ServiceResponse"]
+            header = portal.get("cmmMsgHeader") if isinstance(portal, dict) else None
+            code = header.get("returnReasonCode") if isinstance(header, dict) else None
+            raise _mark(ValueError("TAGO error"), _tago_reason(code, portal=True))
+        code = response.get("header", {}).get("resultCode")
+        if code not in ("00", "0000"):
+            raise _mark(ValueError("TAGO error"), _tago_reason(code))
         body = response.get("body")
         if not isinstance(body, dict) or integer(body, "pageNo") != n or integer(body, "numOfRows") != 300:
             raise ValueError("missing page")
@@ -288,19 +356,27 @@ def tago_stops(city, route, items):
 
 
 def collect(city, fetch, key=None):
-    if city in BIS:
-        roster = list(bis_routes(city, bis_rows(city, fetch)))
-    else:
-        roster = list(tago_routes(city, tago_rows(city, fetch, key)))
-    if not roster or len({r.id for r in roster}) != len(roster):
-        raise ValueError("empty or duplicate roster")
+    total = 0
     stops = {}
-    for r in roster:
+    try:
         if city in BIS:
-            items = list(bis_stops(city, r.id, bis_rows(city, fetch, r.id)))
+            roster = list(bis_routes(city, bis_rows(city, fetch)))
         else:
-            items = tago_stops(city, r.id, tago_rows(city, fetch, key, r.id))
-        if len({(s.variant, s.sequence) for s in items}) != len(items):
-            raise ValueError("duplicate stop position")
-        stops[r.id] = items
+            roster = list(tago_routes(city, tago_rows(city, fetch, key)))
+        if not roster or len({r.id for r in roster}) != len(roster):
+            raise ValueError("empty or duplicate roster")
+        total = len(roster)
+        for r in roster:
+            if city in BIS:
+                items = list(bis_stops(city, r.id, bis_rows(city, fetch, r.id)))
+            else:
+                items = tago_stops(city, r.id, tago_rows(city, fetch, key, r.id))
+            if len({(s.variant, s.sequence) for s in items}) != len(items):
+                raise ValueError("duplicate stop position")
+            stops[r.id] = items
+    except (ValueError, OSError, TypeError, AttributeError) as exc:
+        if not hasattr(exc, "_provider_reason"):
+            _mark(exc, _Reason.Network if isinstance(exc, OSError) else _Reason.InvalidPayload)
+        exc._provider_progress = (len(stops), total)
+        raise
     return Catalog(roster, stops)

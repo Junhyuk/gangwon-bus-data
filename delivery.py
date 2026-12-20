@@ -12,12 +12,15 @@ import time
 
 from catalog import (Catalog, MAX_BYTES, MAX_OCCURRENCES, MAX_ROUTES, NAMESPACES,
                      diff, json_bytes, read_previous, tag, write_snapshot)
-from providers import BIS, Client, TLSFailure, TagoStopError99, collect
+from providers import BIS, Client, TLSFailure, TagoStopError99, collect, error_diagnostic
 
 REPO = "Junhyuk/gangwon-bus-data"
 
 
 def error_category(exc):
+    diagnostic = error_diagnostic(exc)
+    if diagnostic is not None:
+        return diagnostic
     for category in (TagoStopError99, TLSFailure, PermissionError, TimeoutError, OSError,
                      json.JSONDecodeError, ValueError, sqlite3.Error, subprocess.SubprocessError):
         if isinstance(exc, category):
@@ -211,10 +214,16 @@ def main():
             if city in BIS:
                 if os.getenv(f"BIS_{city.upper()}_ENABLED") != "true":
                     raise PermissionError("BIS access disabled")
-                return collect(city, client)
-            if not key:
+            elif not key:
                 raise PermissionError("TAGO key not configured")
-            return collect(city, client, key)
+            print(f"{city}: collecting {'BIS' if city in BIS else 'TAGO'}", flush=True)
+            try:
+                data = collect(city, client) if city in BIS else collect(city, client, key)
+            except Exception as exc:
+                print(f"{city}: {error_category(exc)}", flush=True)
+                raise
+            print(f"{city}: fetched {len(data.routes)} routes", flush=True)
+            return data
 
         if args.check:
             return check_only(root, folder, epoch, source)

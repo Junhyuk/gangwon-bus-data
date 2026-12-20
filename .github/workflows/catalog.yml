@@ -8,7 +8,7 @@ name: Gangwon static catalogs
         type: choice
         description: Only publish after redistribution approval and successful smoke
         default: offline
-        options: [offline, smoke, check, publish]
+        options: [offline, probe, smoke, check, publish]
 
 concurrency:
   group: catalog-main
@@ -33,7 +33,7 @@ jobs:
         if: >-
           (github.event_name == 'schedule' && vars.CATALOG_COLLECTION_ENABLED != 'true' &&
            vars.CATALOG_RELEASE_ENABLED != 'true') ||
-          (inputs.mode == 'check' && vars.CATALOG_COLLECTION_ENABLED != 'true') ||
+          ((inputs.mode == 'check' || inputs.mode == 'probe') && vars.CATALOG_COLLECTION_ENABLED != 'true') ||
           (inputs.mode == 'publish' && vars.CATALOG_RELEASE_ENABLED != 'true')
         run: |
           echo '### Offline only: requested operation disabled' >> "$GITHUB_STEP_SUMMARY"
@@ -43,6 +43,31 @@ jobs:
             echo '::error::Requested operation disabled.'
             exit 1
           fi
+
+  probe:
+    needs: offline
+    if: >-
+      github.repository == 'Junhyuk/gangwon-bus-data' &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'probe' &&
+      vars.CATALOG_COLLECTION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Read-only sample of each roster and first route
+        env:
+          TAGO_SERVICE_KEY: ${{ secrets.TAGO_SERVICE_KEY }}
+          BIS_GANGNEUNG_ENABLED: ${{ vars.BIS_GANGNEUNG_ENABLED }}
+          BIS_SAMCHEOK_ENABLED: ${{ vars.BIS_SAMCHEOK_ENABLED }}
+          BIS_SOKCHO_ENABLED: ${{ vars.BIS_SOKCHO_ENABLED }}
+          CATALOG_COLLECTION_ENABLED: ${{ vars.CATALOG_COLLECTION_ENABLED }}
+          CATALOG_MODE: ${{ inputs.mode }}
+        run: python3 -B probe.py
 
   collect:
     needs: offline

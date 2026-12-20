@@ -132,6 +132,20 @@ class DeliveryTests(unittest.TestCase):
         self.assertNotIn("https", summary)
         self.assertNotIn("Error", (self.root / "checks.json").read_text())
 
+    def test_job_reports_only_safe_provider_stage_not_the_response(self):
+        import providers
+        def source(city):
+            def fake(*args):
+                if city == "wonju":
+                    raise providers.TagoStopError99("private")
+                return {"private": "private"}
+            return providers.collect(city, fake, "private")
+        code, _, summary = self.scheduled_run({}, source, check=True)
+        self.assertEqual(code, 1)
+        self.assertIn("InvalidPayload (list 0/0)", summary)
+        self.assertNotIn("private", summary.lower())
+        self.assertNotIn("InvalidPayload", (self.root / "checks.json").read_text())
+
     def test_manual_check_compares_last_success_even_after_failures(self):
         def first(city):
             if city == "gangneung":
