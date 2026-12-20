@@ -1,7 +1,7 @@
 {
   "checks": {
     "chuncheon": {
-      "checked_at": 1797734561,
+      "checked_at": 1797735840,
       "status": "failed"
     },
     "gangneung": {
@@ -29,11 +29,15 @@
       "verified_at": 1797734561
     },
     "taebaek": {
-      "checked_at": 1797734561,
-      "status": "failed"
+      "checked_at": 1797735840,
+      "content_sha256": "9ec7def65be429499d523939b6968a944ff6e30dadebd144d266310d25de3dcf",
+      "occurrence_count": 2098,
+      "route_count": 23,
+      "status": "initial",
+      "verified_at": 1797735840
     },
     "wonju": {
-      "checked_at": 1797734561,
+      "checked_at": 1797735840,
       "status": "failed"
     }
   },
