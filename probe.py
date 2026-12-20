@@ -1,6 +1,7 @@
 """Read-only, manual Actions diagnostic. Never a full collection."""
 
 import os
+from contextlib import closing
 
 from catalog import Catalog, NAMESPACES, validate
 from delivery import REPO, error_category
@@ -58,10 +59,11 @@ def main():
              "| City | Result | Stage | Routes | First route stops | Error |",
              "|---|---|---|---:|---:|---|"]
     incomplete = False
-    for city in NAMESPACES:
-        status, stage, count, stops, reason = sample(city, client, key)
-        lines.append(f"| {city} | {status} | {stage} | {count} | {stops} | {reason} |")
-        incomplete |= status != "sampled"
+    with closing(client):
+        for city in NAMESPACES:
+            status, stage, count, stops, reason = sample(city, client, key)
+            lines.append(f"| {city} | {status} | {stage} | {count} | {stops} | {reason} |")
+            incomplete |= status != "sampled"
     report = "\n".join(lines)
     print(report)
     if summary := os.getenv("GITHUB_STEP_SUMMARY"):

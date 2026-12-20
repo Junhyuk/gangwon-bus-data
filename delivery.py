@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 import time
+from contextlib import closing
 
 from catalog import (Catalog, MAX_BYTES, MAX_OCCURRENCES, MAX_ROUTES, NAMESPACES,
                      diff, json_bytes, read_previous, tag, write_snapshot)
@@ -205,7 +206,7 @@ def main():
     client = Client()
     key = os.environ.pop("TAGO_SERVICE_KEY", "").strip()
     epoch = int(time.time())
-    with TemporaryDirectory() as tmp:
+    with closing(client), TemporaryDirectory() as tmp:
         folder = Path(tmp)
         previous = folder / "previous"
         previous.mkdir()

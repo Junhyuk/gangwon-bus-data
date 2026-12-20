@@ -7,6 +7,7 @@ from urllib.parse import urlsplit, parse_qs
 from urllib.error import HTTPError, URLError
 
 import providers
+from catalog import diff, logical_records
 
 
 def page(items, total=1, n=1, size=300):
@@ -35,6 +36,51 @@ def scripted_client(*payloads):
 
 
 class ProviderTests(unittest.TestCase):
+    def test_bis_error_document_never_changes_host(self):
+        for city in providers.BIS:
+            with self.subTest(city=city):
+                calls = []
+                def send(req, timeout):
+                    calls.append(req.host)
+                    body = BytesIO(b"<html>Service unavailable</html>")
+                    body.status = 200
+                    return body
+                with self.assertRaises(ValueError):
+                    providers.collect(city, providers.Client(send, lambda: 0, lambda _: None))
+                self.assertEqual(calls, [urlsplit(providers.BIS[city]).hostname])
+
+
+    def test_bis_roster_permutations_keep_hash_but_not_actual_edits(self):
+        roster = [{"routeId": rid, "routeNm": number} for rid, number in
+                  [("z", "2"), ("b", "10"), ("c", "2-10"), ("a", "2"),
+                   ("x", "마을10"), ("y", "마을2"), ("d", "2-3")]]
+        stops = [{"stationNm": "B", "stationOrder": 2}, {"stationNm": "A", "stationOrder": 1}]
+        for city in ("gangneung", "samcheok", "sokcho"):
+            with self.subTest(city=city):
+                def collect(rows, order=stops):
+                    def fetch(url, query, headers):
+                        if "routeId" not in query:
+                            return {"list": rows}
+                        return {"stationList": order if query["routeId"] == "z" else []}
+                    return providers.collect(city, fetch)
+                original = collect(roster)
+                shuffled = collect(roster[::-1])
+                digest = logical_records(city, original)[0]
+                self.assertEqual(logical_records(city, shuffled)[0], digest)
+                self.assertEqual([r.id for r in original.routes], ["a", "z", "d", "c", "b", "y", "x"])
+                self.assertFalse(diff(original, shuffled)["order_changed"])
+                renamed = collect([dict(roster[0], startName="New"), *roster[1:]])
+                self.assertNotEqual(logical_records(city, renamed)[0], digest)
+                self.assertEqual(diff(original, renamed)["route_edits"], ["z"])
+                reordered = collect(roster, stops[::-1])
+                self.assertNotEqual(logical_records(city, reordered)[0], digest)
+                self.assertEqual(diff(original, reordered)["stop_edits"], ["z"])
+
+    def test_tago_preserves_provider_roster_order(self):
+        roster = page([{"routeid": "z", "routeno": "10"}, {"routeid": "a", "routeno": "2"}], 2)
+        data = providers.collect("wonju", responses(roster, page([], 0), page([], 0)), "fake")
+        self.assertEqual([r.id for r in data.routes], ["z", "a"])
+
     def test_transport_reports_final_cause_without_urls_and_preserves_limits(self):
         for event, expected, count in [
             (403, "HTTP403", 1), (404, "HTTP4xx", 1), (503, "HTTP5xx", 3), (429, "HTTP429", 1),
@@ -144,7 +190,7 @@ class ProviderTests(unittest.TestCase):
     def test_bis_queries_and_order(self):
         for city, base, path in [
             ("gangneung", "https://bis.gn.go.kr", "/search/route/map"),
-            ("samcheok", "https://www.samcheok.go.kr/bis", "/search/route/map"),
+            ("samcheok", "https://samcheokbis.busrang.com/bis", "/search/route/map"),
             ("sokcho", "https://bis.sokcho.go.kr", "/sokcho/search/route/map"),
         ]:
             def fetch(url, query, headers):

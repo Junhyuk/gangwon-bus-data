@@ -6,17 +6,18 @@ import re
 import socket
 import ssl
 import time
+from contextlib import contextmanager
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 from enum import Enum
-from http.client import HTTPException
+from http.client import HTTPException, HTTPSConnection
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from catalog import Catalog, MAX_ROUTES, Route, Stop
 
-BIS = {"gangneung": "https://bis.gn.go.kr", "samcheok": "https://www.samcheok.go.kr/bis",
+BIS = {"gangneung": "https://bis.gn.go.kr", "samcheok": "https://samcheokbis.busrang.com/bis",
        "sokcho": "https://bis.sokcho.go.kr"}
 TAGO = {"wonju": "32020", "taebaek": "32050", "chuncheon": "32010"}
 TAGO_BASE = "https://apis.data.go.kr/1613000/BusRouteInfoInqireService/"
@@ -100,13 +101,39 @@ class Client:
     """One instance shared across all cities, pages and retries."""
 
     def __init__(self, send=None, clock=time.monotonic, sleep=time.sleep, wall_clock=time.time):
-        self.send = send or build_opener(NoRedirect()).open
+        self._open = build_opener(NoRedirect()).open
+        self.send = send or self._send
+        self._tago = None
         self.clock, self.sleep = clock, sleep
         self.wall_clock = wall_clock
         self.ready = 0
         self.host_ready = {}
         self.city_retries = {}
         self.route_retries = {}
+
+    def close(self):
+        if self._tago is not None:
+            self._tago.close()
+            self._tago = None
+
+    @contextmanager
+    def _send(self, request, timeout):
+        # Keep one verified connection for serial TAGO requests; never follow redirects.
+        if not request.full_url.startswith(TAGO_BASE):
+            with self._open(request, timeout=timeout) as response:
+                yield response
+            return
+        if self._tago is None:
+            self._tago = HTTPSConnection("apis.data.go.kr", timeout=timeout)
+        try:
+            self._tago.request("GET", request.selector, headers=dict(request.header_items()))
+            with self._tago.getresponse() as response:
+                if response.status != 200:
+                    raise HTTPError("", response.status, "TAGO HTTP error", response.headers, response)
+                yield response
+        except Exception:
+            self.close()
+            raise
 
     def __call__(self, url, params, headers):
         host = urlsplit(url).hostname
@@ -355,6 +382,12 @@ def tago_stops(city, route, items):
     return result
 
 
+def _bis_route_order(route):
+    # BIS list order varies across requests. Compare digit runs numerically (2-3 before 2-10).
+    parts = re.split(r"([0-9]+)", route.number.casefold())
+    return tuple(int(part) if i % 2 else part for i, part in enumerate(parts)), route.id
+
+
 def collect(city, fetch, key=None):
     total = 0
     stops = {}
@@ -365,6 +398,8 @@ def collect(city, fetch, key=None):
             roster = list(tago_routes(city, tago_rows(city, fetch, key)))
         if not roster or len({r.id for r in roster}) != len(roster):
             raise ValueError("empty or duplicate roster")
+        if city in BIS:
+            roster.sort(key=_bis_route_order)
         total = len(roster)
         for r in roster:
             if city in BIS:
