@@ -31,8 +31,10 @@ def error_category(exc):
 
 def allowed(mode="publish"):
     event = os.getenv("GITHUB_EVENT_NAME")
-    switch = {"check": "CATALOG_COLLECTION_ENABLED", "publish": "CATALOG_RELEASE_ENABLED"}[mode]
-    requested = event == "schedule" or (event == "workflow_dispatch" and os.getenv("CATALOG_MODE") == mode)
+    switch = {"check": "CATALOG_COLLECTION_ENABLED", "retry-failed": "CATALOG_COLLECTION_ENABLED",
+              "publish": "CATALOG_RELEASE_ENABLED"}[mode]
+    requested = ((event == "schedule" and mode != "retry-failed")
+                 or (event == "workflow_dispatch" and os.getenv("CATALOG_MODE") == mode))
     return (requested and os.getenv("GITHUB_ACTIONS") == "true" and os.getenv("GITHUB_REPOSITORY") == REPO
             and os.getenv("GITHUB_REF") == "refs/heads/main"
             and os.getenv(switch) == "true")
@@ -83,15 +85,19 @@ def run(root, *args):
     subprocess.run(list(args), cwd=root, check=True, capture_output=True, timeout=180)
 
 
-def previous_aggregates(path, epoch):
+def previous_aggregates(path, epoch, retry_failed):
     if not path.exists():
-        return {}
+        if retry_failed:
+            raise ValueError("missing retry baseline")
+        return {}, {}
     payload = json.loads(path.read_bytes())
     if (not isinstance(payload, dict) or payload.get("schema_version") != 1
             or not isinstance(payload.get("checks"), dict)
             or payload["checks"].keys() != NAMESPACES.keys()):
         raise ValueError("invalid check baseline")
-    previous = {}
+    if retry_failed and (payload.keys() != {"schema_version", "checks"} or type(payload["schema_version"]) is not int):
+        raise ValueError("unexpected retry baseline")
+    previous, retained = {}, {}
     for city, item in payload["checks"].items():
         if (not isinstance(item, dict) or item.get("status") not in ("initial", "changed", "unchanged", "failed")
                 or type(item.get("checked_at")) is not int or not 0 < item["checked_at"] < epoch):
@@ -107,13 +113,22 @@ def previous_aggregates(path, epoch):
             raise ValueError("invalid check metrics")
         previous[city] = {key: item[key] for key in
                           ("content_sha256", "verified_at", "route_count", "occurrence_count")}
-    return previous
+        if retry_failed:
+            failed = item["status"] == "failed"
+            if (item.keys() != previous[city].keys() | {"checked_at", "status"}
+                    or failed != (item["verified_at"] < item["checked_at"])):
+                raise ValueError("inconsistent retry baseline")
+            if not failed:
+                retained[city] = item
+    return previous, retained
 
 
-def check_only(root, folder, epoch, source):
-    old = previous_aggregates(root / "checks.json", epoch)
+def check_only(root, folder, epoch, source, retry_failed=False):
+    old, retained = previous_aggregates(root / "checks.json", epoch, retry_failed)
     latest, changes, errors = old.copy(), set(), {}
     for city in NAMESPACES:
+        if city in retained:
+            continue
         try:
             data = source(city)
             entry = write_snapshot(folder, city, data, epoch)
@@ -130,18 +145,27 @@ def check_only(root, folder, epoch, source):
                             ("content_sha256", "verified_at", "route_count", "occurrence_count")}
         except Exception as exc:
             errors[city] = error_category(exc)
-    checks = report_checks(old, latest, changes, errors, epoch, "collection only (no release)")
+    mode = "retry-failed (not a full collection; no release)" if retry_failed else "collection only (no release)"
+    checks = report_checks(old, latest, changes, errors, epoch, mode, retained)
+    if len(retained) == len(NAMESPACES):
+        return 0
     for city, metrics in latest.items():
         checks[city].update(metrics)
     commit_json(root, "checks.json", {"schema_version": 1, "checks": checks}, tag(epoch))
     return int(bool(errors))
 
 
-def report_checks(old, latest, changes, errors, epoch, mode):
+def report_checks(old, latest, changes, errors, epoch, mode, retained=None):
     checks = {}
     lines = [f"### Catalog comparison: {mode}", "",
              "| City | Status | Routes | Occurrences | Error |", "|---|---|---:|---:|---|"]
     for city in NAMESPACES:
+        if retained and city in retained:
+            entry = retained[city]
+            checks[city] = entry
+            lines.append(f"| {city} | retained (checked_at={entry['checked_at']}, verified_at={entry['verified_at']}) "
+                         f"| {entry['route_count']} | {entry['occurrence_count']} | - |")
+            continue
         if city in errors:
             status = "failed"
         elif city not in old:
@@ -195,14 +219,15 @@ def commit_json(root, name, manifest, version, *extra):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--publish", action="store_true")
-    modes.add_argument("--check", action="store_true", help="record aggregate checks only")
+    modes.add_argument("--publish", dest="mode", action="store_const", const="publish")
+    modes.add_argument("--check", dest="mode", action="store_const", const="check",
+                       help="record aggregate checks only")
+    modes.add_argument("--retry-failed", dest="mode", action="store_const", const="retry-failed",
+                       help="manually retry failed aggregate checks only")
     args = parser.parse_args()
     root = Path(__file__).resolve().parent
-    if args.publish or args.check:
-        mode = "check" if args.check else "publish"
-        if not (allowed(mode) and (root / ".git").is_dir()):
-            parser.error(mode + " disabled")
+    if args.mode and not (allowed(args.mode) and (root / ".git").is_dir()):
+        parser.error(args.mode + " disabled")
     client = Client()
     key = os.environ.pop("TAGO_SERVICE_KEY", "").strip()
     epoch = int(time.time())
@@ -226,8 +251,8 @@ def main():
             print(f"{city}: fetched {len(data.routes)} routes", flush=True)
             return data
 
-        if args.check:
-            return check_only(root, folder, epoch, source)
+        if args.mode in ("check", "retry-failed"):
+            return check_only(root, folder, epoch, source, retry_failed=args.mode == "retry-failed")
 
         pointer = json.loads((root / "latest.json").read_bytes())
         old = pointer["cities"]
@@ -242,11 +267,11 @@ def main():
 
         latest, changes, errors = prepare(old, folder, epoch, source, download)
         blocked = not old and bool(errors)
-        mode = "publish" if args.publish else "smoke (no publication)"
-        if args.publish and blocked:
+        mode = "publish" if args.mode == "publish" else "smoke (no publication)"
+        if args.mode == "publish" and blocked:
             mode = "initial publication blocked (requires all six cities)"
         checks = report_checks(old, latest, changes, errors, epoch, mode)
-        if args.publish and not blocked:
+        if args.mode == "publish" and not blocked:
             manifest = {"schema_version": 1, "cities": latest, "checks": checks}
             publish(root, folder, manifest, changes, epoch)
         return int(bool(errors))

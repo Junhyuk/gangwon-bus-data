@@ -8,10 +8,10 @@ name: Gangwon static catalogs
         type: choice
         description: Only publish after redistribution approval and successful smoke
         default: offline
-        options: [offline, probe, smoke, check, publish]
+        options: [offline, probe, smoke, check, retry-failed, publish]
 
 concurrency:
-  group: catalog-main
+  group: catalog-${{ github.ref }}
   cancel-in-progress: false
 
 permissions: {}
@@ -33,7 +33,8 @@ jobs:
         if: >-
           (github.event_name == 'schedule' && vars.CATALOG_COLLECTION_ENABLED != 'true' &&
            vars.CATALOG_RELEASE_ENABLED != 'true') ||
-          ((inputs.mode == 'check' || inputs.mode == 'probe') && vars.CATALOG_COLLECTION_ENABLED != 'true') ||
+          ((inputs.mode == 'check' || inputs.mode == 'probe' || inputs.mode == 'retry-failed') &&
+           vars.CATALOG_COLLECTION_ENABLED != 'true') ||
           (inputs.mode == 'publish' && vars.CATALOG_RELEASE_ENABLED != 'true')
         run: |
           echo '### Offline only: requested operation disabled' >> "$GITHUB_STEP_SUMMARY"
@@ -75,16 +76,25 @@ jobs:
       github.repository == 'Junhyuk/gangwon-bus-data' &&
       github.ref == 'refs/heads/main' &&
       ((github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke') ||
-       ((github.event_name == 'schedule' || inputs.mode == 'check') &&
+       ((github.event_name == 'schedule' || inputs.mode == 'check' || inputs.mode == 'retry-failed') &&
         vars.CATALOG_COLLECTION_ENABLED == 'true') ||
        ((github.event_name == 'schedule' || inputs.mode == 'publish') &&
         vars.CATALOG_RELEASE_ENABLED == 'true'))
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.mode == 'retry-failed' && 'macos-15' || 'ubuntu-latest' }}
     timeout-minutes: 90
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: inputs.mode == 'retry-failed'
+        with:
+          python-version: '3.13'
+      - name: Require current main for aggregate recovery
+        if: inputs.mode == 'retry-failed'
+        run: |
+          git fetch --no-tags origin refs/heads/main
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
       - name: Collect and compare
         env:
           GH_TOKEN: ${{ github.token }}
@@ -105,6 +115,7 @@ jobs:
           fi
           case "$CATALOG_MODE" in
             check) python3 -B delivery.py --check ;;
+            retry-failed) python3 -B delivery.py --retry-failed ;;
             publish) python3 -B delivery.py --publish ;;
             smoke) python3 -B delivery.py ;;
             *) exit 1 ;;

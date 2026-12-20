@@ -35,11 +35,11 @@ class DeliveryTests(unittest.TestCase):
         return self.root / (city + ".sqlite")
 
     def scheduled_run(self, old, source, *, smoke=False, check=False, manual=False,
-                      enabled=True, epoch=200):
+                      enabled=True, epoch=200, retry=False, reject_push=False):
         pointer = self.root / "latest.json"
         pointer.write_text(json.dumps({"schema_version": 1, "cities": old}))
         (self.root / ".git").mkdir(exist_ok=True)
-        summary = self.root / "summary.md"
+        summary = self.root / f"summary-{epoch}.md"
         env = dict(GITHUB_REPOSITORY="Junhyuk/gangwon-bus-data", GITHUB_REF="refs/heads/main",
                    GITHUB_ACTIONS="true", CATALOG_RELEASE_ENABLED="false" if check else "true",
                    CATALOG_COLLECTION_ENABLED="true" if enabled else "false",
@@ -49,14 +49,20 @@ class DeliveryTests(unittest.TestCase):
                    BIS_SOKCHO_ENABLED="true", BIS_GANGNEUNG_ENABLED="true",
                    BIS_SAMCHEOK_ENABLED="true", TAGO_SERVICE_KEY="fake")
 
+        if retry:
+            env["CATALOG_MODE"] = "retry-failed"
         self.commands = []
         def offline_command(root, *args):
             self.commands.append(args)
+            if reject_push and args[:2] == ("git", "push"):
+                raise OSError("non-fast-forward")
             if args[:3] == ("gh", "release", "download"):
                 name = args[args.index("--pattern") + 1]
                 shutil.copyfile(root / name, Path(args[args.index("--dir") + 1]) / name)
 
         argv = ["delivery.py"] if smoke else ["delivery.py", "--check" if check else "--publish"]
+        if retry:
+            argv = ["delivery.py", "--retry-failed"]
         with patch.dict(os.environ, env, clear=True), patch("sys.argv", argv), \
              patch("delivery.__file__", str(self.root / "delivery.py")), \
              patch("delivery.collect", side_effect=lambda city, *_: source(city)), \
@@ -67,6 +73,85 @@ class DeliveryTests(unittest.TestCase):
             except SystemExit as exc:
                 code = exc.code
         return code, json.loads(pointer.read_text()), summary.read_text() if summary.exists() else ""
+
+    def test_retry_failed_preserves_prior_checks_and_retries_remaining_only(self):
+        def first(city):
+            if city == "wonju":
+                raise OSError
+            return sample()
+        def second(city):
+            if city in ("wonju", "taebaek", "chuncheon"):
+                raise OSError
+            return sample()
+        self.scheduled_run({}, first, check=True, epoch=100)
+        self.scheduled_run({}, second, check=True, epoch=200)
+        file = self.root / "checks.json"
+        before = json.loads(file.read_text())["checks"]
+        calls = []
+        def recover(city):
+            calls.append(city)
+            if city == "taebaek":
+                raise OSError
+            return sample()
+        code, pointer, summary = self.scheduled_run(self.old, recover, retry=True, manual=True, epoch=300)
+        self.assertEqual(code, 1)
+        self.assertCountEqual(calls, ["wonju", "taebaek", "chuncheon"])
+        self.assertEqual(pointer, self.manifest)
+        self.assertEqual(self.commands[0], ("git", "add", "--", "checks.json"))
+        self.assertTrue(all(cmd[0] == "git" for cmd in self.commands))
+        after = json.loads(file.read_text())["checks"]
+        for city in ("gangneung", "samcheok", "sokcho"):
+            self.assertEqual(after[city], before[city])
+            self.assertIn(f"| {city} | retained", summary)
+        self.assertIn("checked_at=200", summary)
+        self.assertIn("not a full collection", summary)
+        self.assertEqual(after["wonju"]["status"], "initial")
+        self.assertEqual(after["chuncheon"]["status"], "unchanged")
+        self.assertEqual(after["taebaek"], dict(before["taebaek"], checked_at=300))
+        calls.clear()
+        code, _, _ = self.scheduled_run({}, lambda c: calls.append(c) or sample(),
+                                        retry=True, manual=True, epoch=400)
+        self.assertEqual((code, calls), (0, ["taebaek"]))
+        final = file.read_bytes()
+        code, _, summary = self.scheduled_run({}, calls.append, retry=True, manual=True, epoch=500)
+        self.assertEqual((code, calls), (0, ["taebaek"]))
+        self.assertEqual(summary.count("retained"), 6)
+        self.assertFalse(self.commands)
+        self.assertEqual(file.read_bytes(), final)
+
+    def test_retry_failed_rejects_missing_or_corrupt_baseline_before_collection(self):
+        file = self.root / "checks.json"
+        calls = []
+        with self.assertRaises(ValueError):
+            self.scheduled_run({}, calls.append, retry=True, manual=True)
+        self.assertFalse(file.exists())
+        self.scheduled_run({}, lambda _: sample(), check=True, epoch=100)
+        valid = json.loads(file.read_text())
+        for bad_item in [dict(valid["checks"]["wonju"], extra="private"),
+                         dict(valid["checks"]["wonju"], verified_at=98),
+                         {"status": "failed", "checked_at": 105, "route_count": 1}]:
+            payload = dict(valid, checks=dict(valid["checks"], wonju=bad_item))
+            file.write_text(json.dumps(payload))
+            with self.assertRaises(ValueError):
+                self.scheduled_run({}, calls.append, retry=True, manual=True)
+            self.assertEqual(json.loads(file.read_text()), payload)
+            self.assertFalse(self.commands)
+        self.assertFalse(calls)
+
+    def test_retry_failed_requires_manual_collection_permission_and_never_forces_push(self):
+        def fail(city):
+            raise OSError
+        self.scheduled_run({}, fail, check=True, epoch=100)
+        calls = []
+        for manual, enabled in [(False, True), (True, False)]:
+            code, _, _ = self.scheduled_run({}, calls.append, retry=True, manual=manual, enabled=enabled)
+            self.assertEqual(code, 2)
+            self.assertFalse(self.commands)
+            self.assertFalse(calls)
+        with self.assertRaisesRegex(OSError, "non-fast-forward"):
+            self.scheduled_run({}, lambda _: sample(), retry=True, manual=True, reject_push=True)
+        self.assertEqual([cmd for cmd in self.commands if cmd[:2] == ("git", "push")],
+                         [("git", "push", "origin", "HEAD:refs/heads/main")])
 
     def test_scheduled_check_commits_only_aggregate_fields(self):
         code, pointer, summary = self.scheduled_run(self.old, lambda _: sample("private"), check=True)
