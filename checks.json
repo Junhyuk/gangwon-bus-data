@@ -1,8 +1,12 @@
 {
   "checks": {
     "chuncheon": {
-      "checked_at": 1797735840,
-      "status": "failed"
+      "checked_at": 1797736565,
+      "content_sha256": "1baa2ca95c6fcd23e21e5ce72eb2372c07be6fd71a4bd32a40e64c811f5ace5f",
+      "occurrence_count": 16444,
+      "route_count": 225,
+      "status": "initial",
+      "verified_at": 1797736565
     },
     "gangneung": {
       "checked_at": 1797734561,
@@ -37,7 +41,7 @@
       "verified_at": 1797735840
     },
     "wonju": {
-      "checked_at": 1797735840,
+      "checked_at": 1797736565,
       "status": "failed"
     }
   },
