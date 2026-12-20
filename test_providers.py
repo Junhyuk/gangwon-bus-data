@@ -1,3 +1,4 @@
+import ssl
 import unittest
 from io import BytesIO
 from urllib.parse import urlsplit, parse_qs
@@ -109,6 +110,25 @@ class ProviderTests(unittest.TestCase):
         stops = {"stationList": [{"routeId": "X", "stationNm": "A"}]}
         with self.assertRaises(ValueError):
             providers.collect("sokcho", responses(roster, stops))
+
+    def test_tls_failures_are_sanitized_and_never_retried(self):
+        for error in (ssl.SSLCertVerificationError, ssl.SSLError):
+            for wrapped in (True, False):
+                with self.subTest(error=error, wrapped=wrapped):
+                    calls = []
+                    def send(req, timeout):
+                        calls.append(1)
+                        reason = error(req.full_url)
+                        raise URLError(reason) if wrapped else reason
+
+                    client = providers.Client(send, lambda: 0, lambda _: None)
+                    with self.assertRaises(OSError) as raised:
+                        client("https://example.test", {"serviceKey": "sensitive"}, {})
+                    self.assertEqual(len(calls), 1)
+                    self.assertIs(type(raised.exception), providers.TLSFailure)
+                    self.assertNotIn("sensitive", str(raised.exception))
+                    self.assertNotIn("example.test", str(raised.exception))
+                    self.assertTrue(raised.exception.__suppress_context__)
 
     def test_http_encoding_retry_limit_and_pacing(self):
         starts = []

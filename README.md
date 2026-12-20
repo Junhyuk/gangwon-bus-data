@@ -16,6 +16,8 @@ python3 -B synthetic.py "$sample_dir"
 
 ## 운영 개시 절차
 
+두 Actions 작업은 모두 `actions/checkout` v6.1.0의 전체 커밋 SHA를 사용합니다. 버전 갱신 시 두 참조를 함께 검토합니다.
+
 1. 운영자가 각 BIS·TAGO의 자동 수집 허용 범위와 쿼터를 확인합니다. 공개 이전에는 6개 도시별 재배포 권한, 출처 표시, 이용 조건도 확인하고 요구되는 문구를 먼저 반영합니다. **승인 전에는 배포를 활성화하지 않습니다.**
 2. 검토한 이 프로젝트만 독립 저장소의 `main`에 둡니다. 다른 저장소의 이력·소스, 인증 정보, DB, 테스트 산출물을 포함하지 않습니다. 최초 `latest.json`은 빈 도시 사전이며 이미 운영 중인 포인터·이력을 덮어쓰지 않습니다.
 3. Workflow dispatch 기본값 `mode=offline`은 키나 제공기관 호출 없이 합성 데이터만 검증합니다. 승인된 도시만 Actions 변수 `BIS_GANGNEUNG_ENABLED`, `BIS_SAMCHEOK_ENABLED`, `BIS_SOKCHO_ENABLED` 각각을 `true`로 설정합니다. TAGO 수집 승인 후 Actions secret `TAGO_SERVICE_KEY`에 **디코딩된** 키를 등록합니다. 미설정 도시는 호출하지 않고 PermissionError로 표시합니다.
@@ -23,6 +25,8 @@ python3 -B synthetic.py "$sample_dir"
 5. 검토 완료 후에만 Actions 변수 `CATALOG_RELEASE_ENABLED=true`로 설정합니다. `main` 직접 push 및 Release 생성 권한이 필요합니다. 화·금 06:00 UTC(한국 15:00, Actions 대기 지연 가능)에 실행되며 수동 배포는 별도로 `mode=publish`가 필요합니다. 중지 시 변수를 해제하고 진행 중인 작업도 확인합니다. 배포 후 raw 포인터, 도시별 Release asset 다운로드, 크기·SHA, 이력을 대조합니다.
 
 ## 입력 및 검증
+
+TLS 연결·인증서 검증 오류는 `TLSFailure`로 표시하며 해당 요청을 재시도하지 않습니다. URL·키·오류 원문을 로그에 출력하지 않습니다. 실패 시 서버 인증서 체인과 실행 환경의 신뢰 저장소를 확인하고, 인증서 검증은 비활성화하지 마세요.
 
 - 강릉 `bis.gn.go.kr`, 삼척 `www.samcheok.go.kr/bis`, 속초 `bis.sokcho.go.kr`: 노선 목록과 노선별 경유 정류장만 조회합니다. 전체 건수가 없는 단일 응답은 최초 완전성을 증명하지 못하므로 첫 수동 점검이 중요합니다.
 - 국토교통부 TAGO `BusRouteInfoInqireService`: 원주 32020, 태백 32050, 춘천 32010. 목록과 경유 정류장 각 300행 × 최대 20페이지, 페이지 번호·크기·총합·수신 건수를 검사합니다. 경유 0건은 검증된 페이지의 totalCount=0만 허용하며 빈 본문은 거부합니다.

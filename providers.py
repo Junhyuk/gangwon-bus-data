@@ -3,9 +3,10 @@
 import json
 import math
 import re
+import ssl
 import time
 from http.client import HTTPException
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -14,6 +15,10 @@ from catalog import Catalog, Route, Stop
 BIS = {"gangneung": "https://bis.gn.go.kr", "samcheok": "https://www.samcheok.go.kr/bis",
        "sokcho": "https://bis.sokcho.go.kr"}
 TAGO = {"wonju": "32020", "taebaek": "32050", "chuncheon": "32010"}
+
+
+class TLSFailure(OSError):
+    """Non-retryable TLS failure, sanitized for delivery diagnostics."""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -57,8 +62,10 @@ class Client:
                         raise
                 elif exc.code not in {408, 500, 502, 503, 504}:
                     raise
-            except (OSError, HTTPException):
-                pass
+            except (OSError, HTTPException) as exc:
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                if isinstance(reason, ssl.SSLError):
+                    raise TLSFailure("TLS connection failed") from None
             self.ready = max(self.ready, self.clock() + 2 ** attempt)
         raise OSError("retry limit")
 
