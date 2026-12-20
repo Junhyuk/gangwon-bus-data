@@ -1,0 +1,97 @@
+{
+  "checks": {
+    "chuncheon": {
+      "checked_at": 1797728407,
+      "status": "changed"
+    },
+    "gangneung": {
+      "checked_at": 1797728407,
+      "status": "unchanged"
+    },
+    "samcheok": {
+      "checked_at": 1797728407,
+      "status": "unchanged"
+    },
+    "sokcho": {
+      "checked_at": 1797728407,
+      "status": "unchanged"
+    },
+    "taebaek": {
+      "checked_at": 1797728407,
+      "status": "unchanged"
+    },
+    "wonju": {
+      "checked_at": 1797728407,
+      "status": "unchanged"
+    }
+  },
+  "cities": {
+    "chuncheon": {
+      "changed_at": 1797728407,
+      "content_sha256": "026bd03f7d3603a3e4d24d07a10dab0088147f0c0cbfd373d1d17a7b2cca53d7",
+      "namespace": "tago",
+      "occurrence_count": 6,
+      "route_count": 2,
+      "sha256": "a0794b3f6c414dec26a595c88bc8d1a1da00c58bd92cb1634d987b5c82cd9ab6",
+      "size_bytes": 16384,
+      "tag": "v20261220-010007",
+      "verified_at": 1797728407
+    },
+    "gangneung": {
+      "changed_at": 1797728402,
+      "content_sha256": "08fda90fe653759741ba32abfd6dd0793ab333326e63ff0df25c6f637014e186",
+      "namespace": "bis.gangneung",
+      "occurrence_count": 6,
+      "route_count": 2,
+      "sha256": "676b789f92cc1079ca032bcca8b3412703dc3630c2df96fda14cd4cf9a3ad27b",
+      "size_bytes": 16384,
+      "tag": "v20261220-010002",
+      "verified_at": 1797728407
+    },
+    "samcheok": {
+      "changed_at": 1797728403,
+      "content_sha256": "6672b48749721faa033e6281ace7e0f6b4f91f126fa779519edb4ee12a2fd10f",
+      "namespace": "bis.samcheok",
+      "occurrence_count": 6,
+      "route_count": 2,
+      "sha256": "9f2b24ee79f6b55efe5339fdcd9fb646eb59a6af5a020adc8ca4490613457293",
+      "size_bytes": 16384,
+      "tag": "v20261220-010003",
+      "verified_at": 1797728407
+    },
+    "sokcho": {
+      "changed_at": 1797728404,
+      "content_sha256": "74c69e673081e222b8571e9b1f7f7786512dcd218f58a47bfe0bfbef19cf6a53",
+      "namespace": "bis.sokcho",
+      "occurrence_count": 6,
+      "route_count": 2,
+      "sha256": "dc909d0da1d5bec3ec490ff62c05ae8bd0eb0f9e43bcadb0d396ccb89c6988bd",
+      "size_bytes": 16384,
+      "tag": "v20261220-010004",
+      "verified_at": 1797728407
+    },
+    "taebaek": {
+      "changed_at": 1797728406,
+      "content_sha256": "948c9b68cbc9f39317a3f109485fbf1e3c241f55d75e647dc13f05ab07d48011",
+      "namespace": "tago",
+      "occurrence_count": 6,
+      "route_count": 2,
+      "sha256": "c80137ec1c8f6f4f94a01ae7476bfaf19e455dd4663a5c9c55b23df54db18eda",
+      "size_bytes": 16384,
+      "tag": "v20261220-010006",
+      "verified_at": 1797728407
+    },
+    "wonju": {
+      "changed_at": 1797728405,
+      "content_sha256": "6cc49447f53eee0e3d8c4106567755d7c7c2dcbca49eabd2120261f0dba29dc6",
+      "namespace": "tago",
+      "occurrence_count": 6,
+      "route_count": 2,
+      "sha256": "4e42c26d81e01fe65dd3466bfda93953c1cb483cab50600b357064c8dc98fb6b",
+      "size_bytes": 16384,
+      "tag": "v20261220-010005",
+      "verified_at": 1797728407
+    }
+  },
+  "schema_version": 1
+}
