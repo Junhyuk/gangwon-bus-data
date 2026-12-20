@@ -1,0 +1,37 @@
+{
+  "checks": {
+    "chuncheon": {
+      "checked_at": 1797731585,
+      "status": "failed"
+    },
+    "gangneung": {
+      "checked_at": 1797731585,
+      "content_sha256": "74b3354e11f5dc0dd0c7af4f560006a30d08e417fe8f02f72ddd41ecbe7f2fed",
+      "occurrence_count": 5945,
+      "route_count": 135,
+      "status": "initial",
+      "verified_at": 1797731585
+    },
+    "samcheok": {
+      "checked_at": 1797731585,
+      "status": "failed"
+    },
+    "sokcho": {
+      "checked_at": 1797731585,
+      "content_sha256": "4164118ef43b9a72170d93131793502629bf958f6009c578e43945249e31b500",
+      "occurrence_count": 8998,
+      "route_count": 71,
+      "status": "initial",
+      "verified_at": 1797731585
+    },
+    "taebaek": {
+      "checked_at": 1797731585,
+      "status": "failed"
+    },
+    "wonju": {
+      "checked_at": 1797731585,
+      "status": "failed"
+    }
+  },
+  "schema_version": 1
+}
