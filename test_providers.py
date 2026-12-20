@@ -1,3 +1,4 @@
+import json
 import ssl
 import unittest
 from io import BytesIO
@@ -18,7 +19,64 @@ def responses(*objects):
     return lambda *args: next(items)
 
 
+def scripted_client(*payloads):
+    requests = []
+    now = [0]
+    def advance(delay):
+        now[0] += delay
+    def send(req, timeout):
+        params = parse_qs(urlsplit(req.full_url).query)
+        requests.append((params["pageNo"][0], now[0]))
+        body = BytesIO(json.dumps(payloads[len(requests) - 1]).encode())
+        body.status = 200
+        return body
+    return providers.Client(send, lambda: now[0], advance), requests
+
+
 class ProviderTests(unittest.TestCase):
+    def test_tago_99_retries_only_failed_stop_page_for_each_city(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        for city in ("wonju", "taebaek", "chuncheon"):
+            with self.subTest(city=city):
+                client, requests = scripted_client(page([{}] * 300, 301), unknown, unknown,
+                                                   page({"nodenm": "last"}, 301, 2))
+                try:
+                    items = providers.tago_rows(city, client, "fake", "route")
+                except ValueError:
+                    self.fail("transient 99 should retry the failed page")
+                self.assertEqual(len(items), 301)
+                self.assertEqual(items[-1], {"nodenm": "last"})
+                self.assertEqual(requests, [("1", 0), ("2", .5), ("2", 1.5), ("2", 3.5)])
+
+    def test_tago_99_bounded_across_routes_and_isolated_by_city(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        success = page([], 0)
+        client, requests = scripted_client(*([unknown] * 3 * 4), unknown, unknown, success)
+        for i in range(5):
+            with self.assertRaises(ValueError):
+                providers.tago_rows("taebaek", client, "fake", str(i))
+        self.assertEqual(len(requests), 13)
+        self.assertEqual(providers.tago_rows("wonju", client, "fake", "0"), [])
+        self.assertEqual(len(requests), 15)
+
+    def test_tago_99_budget_shared_between_pages_of_same_route(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        client, requests = scripted_client(unknown, unknown, page([{}] * 300, 301), unknown)
+        with self.assertRaises(ValueError):
+            providers.tago_rows("chuncheon", client, "fake", "R")
+        self.assertEqual(requests, [("1", 0), ("1", 1), ("1", 3), ("2", 3.5)])
+
+    def test_tago_no_retry_for_roster_99_portal_rejection_or_auth(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        for route, result in [(None, unknown), ("R", dict(unknown, OpenAPI_ServiceResponse={})),
+                              ("R", {"OpenAPI_ServiceResponse": {"cmmMsgHeader": {"returnReasonCode": "99"}}}),
+                              ("R", {"response": {"header": {"resultCode": "30"}}}),
+                              ("R", {"response": {"header": {"resultCode": "22"}}})]:
+            client, requests = scripted_client(result)
+            with self.assertRaises(ValueError):
+                providers.tago_rows("taebaek", client, "fake", route)
+            self.assertEqual(requests, [("1", 0)])
+
     def test_bis_queries_and_order(self):
         for city, base, path in [
             ("gangneung", "https://bis.gn.go.kr", "/search/route/map"),

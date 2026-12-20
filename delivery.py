@@ -5,15 +5,24 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 import time
 
 from catalog import (Catalog, MAX_BYTES, MAX_OCCURRENCES, MAX_ROUTES, NAMESPACES,
-                     diff, json_bytes, logical_records, read_previous, tag, write_snapshot)
-from providers import BIS, Client, collect
+                     diff, json_bytes, read_previous, tag, write_snapshot)
+from providers import BIS, Client, TLSFailure, TagoStopError99, collect
 
 REPO = "Junhyuk/gangwon-bus-data"
+
+
+def error_category(exc):
+    for category in (TagoStopError99, TLSFailure, PermissionError, TimeoutError, OSError,
+                     json.JSONDecodeError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+        if isinstance(exc, category):
+            return category.__name__
+    return "UnknownError"
 
 
 def allowed(mode="publish"):
@@ -62,7 +71,7 @@ def prepare(old, folder, epoch, source, download):
             latest[city] = entry
         except Exception as exc:
             # Never log the raw exception, URL, response or credential.
-            errors[city] = type(exc).__name__
+            errors[city] = error_category(exc)
     return latest, changes, errors
 
 
@@ -97,23 +106,26 @@ def previous_aggregates(path, epoch):
     return previous
 
 
-def check_only(root, epoch, source):
+def check_only(root, folder, epoch, source):
     old = previous_aggregates(root / "checks.json", epoch)
     latest, changes, errors = old.copy(), set(), {}
     for city in NAMESPACES:
         try:
-            digest, routes, stops = logical_records(city, source(city))
+            data = source(city)
+            entry = write_snapshot(folder, city, data, epoch)
+            if read_previous(folder / f"{city}.sqlite", city, entry) != data:
+                raise ValueError("snapshot round-trip mismatch")
             if city in old:
                 baseline = old[city]
-                if (len(routes) < 0.8 * baseline["route_count"]
-                        or len(stops) < 0.8 * baseline["occurrence_count"]):
+                if (entry["route_count"] < 0.8 * baseline["route_count"]
+                        or entry["occurrence_count"] < 0.8 * baseline["occurrence_count"]):
                     raise ValueError("unexpected decline")
-                if digest != baseline["content_sha256"]:
+                if entry["content_sha256"] != baseline["content_sha256"]:
                     changes.add(city)
-            latest[city] = dict(content_sha256=digest, verified_at=epoch,
-                                route_count=len(routes), occurrence_count=len(stops))
-        except Exception:
-            errors[city] = "-"
+            latest[city] = {key: entry[key] for key in
+                            ("content_sha256", "verified_at", "route_count", "occurrence_count")}
+        except Exception as exc:
+            errors[city] = error_category(exc)
     checks = report_checks(old, latest, changes, errors, epoch, "collection only (no release)")
     for city, metrics in latest.items():
         checks[city].update(metrics)
@@ -205,7 +217,7 @@ def main():
             return collect(city, client, key)
 
         if args.check:
-            return check_only(root, epoch, source)
+            return check_only(root, folder, epoch, source)
 
         pointer = json.loads((root / "latest.json").read_bytes())
         old = pointer["cities"]
@@ -234,4 +246,4 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        raise SystemExit("Delivery failed: " + type(exc).__name__) from None
+        raise SystemExit("Delivery failed: " + error_category(exc)) from None

@@ -69,8 +69,7 @@ class DeliveryTests(unittest.TestCase):
         return code, json.loads(pointer.read_text()), summary.read_text() if summary.exists() else ""
 
     def test_scheduled_check_commits_only_aggregate_fields(self):
-        with patch("sqlite3.connect", side_effect=AssertionError("no database in check mode")):
-            code, pointer, summary = self.scheduled_run(self.old, lambda _: sample("private"), check=True)
+        code, pointer, summary = self.scheduled_run(self.old, lambda _: sample("private"), check=True)
         self.assertEqual(code, 0)
         self.assertEqual(pointer, self.manifest)
         self.assertFalse((self.root / "history").exists())
@@ -92,6 +91,46 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(all(args[0] == "git" for args in self.commands))
         self.assertEqual(self.commands[0], ("git", "add", "--", "checks.json"))
         self.assertEqual(self.commands[1][self.commands[1].index("--") + 1:], ("checks.json",))
+
+    def test_check_reopens_private_snapshots_and_rejects_corruption(self):
+        paths = []
+        def altered_snapshot(folder, city, data, epoch):
+            entry = write_snapshot(folder, city, data, epoch)
+            path = folder / f"{city}.sqlite"
+            paths.append(path)
+            if city == "taebaek":
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute("UPDATE route SET name='altered'")
+                entry["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                entry["size_bytes"] = path.stat().st_size
+            return entry
+        with patch("delivery.write_snapshot", altered_snapshot):
+            code, _, summary = self.scheduled_run({}, lambda _: sample(), check=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(paths), 6)
+        self.assertTrue(all(not path.exists() and not path.is_relative_to(self.root) for path in paths))
+        checks = json.loads((self.root / "checks.json").read_text())["checks"]
+        self.assertEqual(checks["taebaek"], {"status": "failed", "checked_at": 200})
+        self.assertEqual(checks["wonju"]["status"], "initial")
+        self.assertNotIn("altered", summary)
+        self.assertNotIn(".sqlite", str(self.commands))
+
+    def test_check_summary_only_uses_allowlisted_error_categories(self):
+        custom = type("PrivateIdentifier", (Exception,), {})
+        def source(city):
+            if city == "wonju":
+                raise PermissionError("https://private.example/key")
+            if city == "taebaek":
+                raise custom("private")
+            raise OSError("private")
+        code, _, summary = self.scheduled_run({}, source, check=True)
+        self.assertEqual(code, 1)
+        self.assertIn("PermissionError", summary)
+        self.assertIn("OSError", summary)
+        self.assertIn("UnknownError", summary)
+        self.assertNotIn("private", summary.lower())
+        self.assertNotIn("https", summary)
+        self.assertNotIn("Error", (self.root / "checks.json").read_text())
 
     def test_manual_check_compares_last_success_even_after_failures(self):
         def first(city):

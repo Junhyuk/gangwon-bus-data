@@ -17,6 +17,12 @@ from catalog import Catalog, Route, Stop
 BIS = {"gangneung": "https://bis.gn.go.kr", "samcheok": "https://www.samcheok.go.kr/bis",
        "sokcho": "https://bis.sokcho.go.kr"}
 TAGO = {"wonju": "32020", "taebaek": "32050", "chuncheon": "32010"}
+TAGO_BASE = "https://apis.data.go.kr/1613000/BusRouteInfoInqireService/"
+TAGO_STOPS = TAGO_BASE + "getRouteAcctoThrghSttnList"
+
+
+class TagoStopError99(ValueError):
+    """A stop page still failed after the allowed recovery attempts."""
 
 
 class TLSFailure(OSError):
@@ -50,6 +56,8 @@ class Client:
         self.wall_clock = wall_clock
         self.ready = 0
         self.host_ready = {}
+        self.city_retries = {}
+        self.route_retries = {}
 
     def __call__(self, url, params, headers):
         host = urlsplit(url).hostname
@@ -71,7 +79,21 @@ class Client:
                 if not isinstance(result, dict):
                     raise ValueError("invalid response")
                 # TAGO can signal temporary service errors even on HTTP 200.
+                if "OpenAPI_ServiceResponse" in result:
+                    return result
                 code = result.get("response", {}).get("header", {}).get("resultCode")
+                if url == TAGO_STOPS and code in ("99", 99):
+                    city = params.get("cityCode")
+                    route = (city, params.get("routeId"))
+                    used = self.route_retries.get(route, 0)
+                    total = self.city_retries.get(city, 0)
+                    if (city not in TAGO.values() or not route[1] or attempt == 2
+                            or used >= 2 or total >= 8):
+                        raise TagoStopError99()
+                    self.route_retries[route] = used + 1
+                    self.city_retries[city] = total + 1
+                    retry_at = self.clock() + 2 ** used
+                    continue
                 if code != "04":
                     return result
             except HTTPError as exc:
@@ -201,15 +223,14 @@ def bis_stops(city, route, items):
 def tago_rows(city, fetch, key, route=None):
     if not key:
         raise ValueError("no service key")
-    base = "https://apis.data.go.kr/1613000/BusRouteInfoInqireService/"
-    operation = "getRouteNoList" if route is None else "getRouteAcctoThrghSttnList"
+    url = TAGO_BASE + "getRouteNoList" if route is None else TAGO_STOPS
     params = dict(serviceKey=key, _type="json", cityCode=TAGO[city], numOfRows=300)
     if route is not None:
         params["routeId"] = route
     result = []
     total = None
     for n in range(1, 21):
-        obj = fetch(base + operation, dict(params, pageNo=n), {"Accept": "application/json"})
+        obj = fetch(url, dict(params, pageNo=n), {"Accept": "application/json"})
         response = obj.get("response", {})
         if "OpenAPI_ServiceResponse" in obj or response.get("header", {}).get("resultCode") not in ("00", "0000"):
             raise ValueError("TAGO error")
