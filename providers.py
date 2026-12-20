@@ -21,6 +21,7 @@ BIS = {"gangneung": "https://bis.gn.go.kr", "samcheok": "https://samcheokbis.bus
        "sokcho": "https://bis.sokcho.go.kr"}
 TAGO = {"wonju": "32020", "taebaek": "32050", "chuncheon": "32010"}
 TAGO_BASE = "https://apis.data.go.kr/1613000/BusRouteInfoInqireService/"
+TAGO_ROUTES = TAGO_BASE + "getRouteNoList"
 TAGO_STOPS = TAGO_BASE + "getRouteAcctoThrghSttnList"
 
 _Reason = Enum("_Reason", "HTTP403 HTTP429 HTTP4xx HTTP5xx HTTPError TLSVerification TLSFailure "
@@ -165,14 +166,17 @@ class Client:
                 if "OpenAPI_ServiceResponse" in result:
                     return result
                 code = result.get("response", {}).get("header", {}).get("resultCode")
-                if url == TAGO_STOPS and code in ("99", 99):
+                if url in (TAGO_ROUTES, TAGO_STOPS) and code in ("99", 99):
                     city = params.get("cityCode")
+                    if city not in TAGO.values() or (url == TAGO_ROUTES and "routeId" in params):
+                        return result
+                    # The roster shares the city's budget but has its own two retries across pages.
                     route = (city, params.get("routeId"))
                     used = self.route_retries.get(route, 0)
                     total = self.city_retries.get(city, 0)
-                    if (city not in TAGO.values() or not route[1] or attempt == 2
-                            or used >= 2 or total >= 8):
-                        raise _mark(TagoStopError99(), _Reason.TAGO99)
+                    if (url == TAGO_STOPS and not route[1]) or attempt == 2 or used >= 2 or total >= 8:
+                        error = TagoStopError99() if url == TAGO_STOPS else ValueError("TAGO error")
+                        raise _mark(error, _Reason.TAGO99)
                     self.route_retries[route] = used + 1
                     self.city_retries[city] = total + 1
                     retry_at = self.clock() + 2 ** used
@@ -312,7 +316,7 @@ def bis_stops(city, route, items):
 def tago_rows(city, fetch, key, route=None):
     if not key:
         raise ValueError("no service key")
-    url = TAGO_BASE + "getRouteNoList" if route is None else TAGO_STOPS
+    url = TAGO_ROUTES if route is None else TAGO_STOPS
     params = dict(serviceKey=key, _type="json", cityCode=TAGO[city], numOfRows=300)
     if route is not None:
         params["routeId"] = route

@@ -176,15 +176,60 @@ class ProviderTests(unittest.TestCase):
             providers.tago_rows("chuncheon", client, "fake", "R")
         self.assertEqual(requests, [("1", 0), ("1", 1), ("1", 3), ("2", 3.5)])
 
-    def test_tago_no_retry_for_roster_99_portal_rejection_or_auth(self):
+    def test_tago_roster_recovers_99_for_each_city(self):
         unknown = {"response": {"header": {"resultCode": "99"}}}
-        for route, result in [(None, unknown), ("R", dict(unknown, OpenAPI_ServiceResponse={})),
-                              ("R", {"OpenAPI_ServiceResponse": {"cmmMsgHeader": {"returnReasonCode": "99"}}}),
-                              ("R", {"response": {"header": {"resultCode": "30"}}}),
-                              ("R", {"response": {"header": {"resultCode": "22"}}})]:
-            client, requests = scripted_client(result)
-            with self.assertRaises(ValueError):
-                providers.tago_rows("taebaek", client, "fake", route)
+        roster = page({"routeid": "R", "routeno": "1"})
+        for city in ("wonju", "taebaek", "chuncheon"):
+            with self.subTest(city=city):
+                client, requests = scripted_client(unknown, unknown, roster, page([], 0))
+                try:
+                    data = providers.collect(city, client, "fake")
+                except ValueError:
+                    self.fail("expected roster recovery")
+                self.assertEqual(data.stops, {"R": []})
+                self.assertEqual(requests, [("1", 0), ("1", 1), ("1", 3), ("1", 3.5)])
+
+    def test_tago_roster_limit_preserves_stage_and_rejects_partial_pages(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        first = page([{"routeid": str(i)} for i in range(300)], total=301)
+        for payloads, pages in [
+            ([unknown] * 3, ["1", "1", "1"]),
+            ([unknown, unknown, first, unknown], ["1", "1", "1", "2"]),
+            ([{"response": {"header": {"resultCode": "04"}}}, unknown, unknown], ["1", "1", "1"]),
+        ]:
+            client, requests = scripted_client(*payloads)
+            with self.assertRaises(ValueError) as raised:
+                providers.collect("wonju", client, "fake")
+            self.assertEqual(providers.error_diagnostic(raised.exception), "TAGO99 (list 0/0)")
+            self.assertEqual([n for n, _ in requests], pages)
+
+    def test_tago_roster_and_stops_share_eight_retries(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        roster = page([{"routeid": str(i)} for i in range(4)], total=4)
+        client, requests = scripted_client(unknown, unknown, roster, *([unknown, unknown, page([], 0)] * 4))
+        with self.assertRaises(ValueError) as raised:
+            providers.collect("wonju", client, "fake")
+        self.assertEqual(providers.error_diagnostic(raised.exception), "TAGO99 (stops 3/4)")
+        self.assertEqual(len(requests), 13)
+
+    def test_tago_no_retry_for_other_endpoints_cities_portal_rejection_or_auth(self):
+        unknown = {"response": {"header": {"resultCode": "99"}}}
+        for route in (None, "R"):
+            for result in [dict(unknown, OpenAPI_ServiceResponse={}),
+                           {"OpenAPI_ServiceResponse": {"cmmMsgHeader": {"returnReasonCode": "99"}}},
+                           {"response": {"header": {"resultCode": "30"}}},
+                           {"response": {"header": {"resultCode": "22"}}}]:
+                client, requests = scripted_client(result)
+                with self.assertRaises(ValueError):
+                    providers.tago_rows("taebaek", client, "fake", route)
+                self.assertEqual(requests, [("1", 0)])
+        for url, city in [(providers.TAGO_BASE + "getRouteNoList", "00000"),
+                          ("https://other.test/getRouteNoList", "32020")]:
+            client, requests = scripted_client(unknown)
+            try:
+                client(url, {"cityCode": city, "pageNo": 1}, {})
+            except ValueError:
+                pass
             self.assertEqual(requests, [("1", 0)])
 
     def test_bis_queries_and_order(self):
