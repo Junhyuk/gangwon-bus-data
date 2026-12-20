@@ -1,35 +1,35 @@
 {
   "checks": {
     "chuncheon": {
-      "checked_at": 1797731585,
+      "checked_at": 1797732962,
       "status": "failed"
     },
     "gangneung": {
-      "checked_at": 1797731585,
-      "content_sha256": "74b3354e11f5dc0dd0c7af4f560006a30d08e417fe8f02f72ddd41ecbe7f2fed",
+      "checked_at": 1797732962,
+      "content_sha256": "1cf821268f382a616614509b498f0aaa50ebfa924fa067be75c4da09041d1fb4",
       "occurrence_count": 5945,
       "route_count": 135,
-      "status": "initial",
-      "verified_at": 1797731585
+      "status": "changed",
+      "verified_at": 1797732962
     },
     "samcheok": {
-      "checked_at": 1797731585,
+      "checked_at": 1797732962,
       "status": "failed"
     },
     "sokcho": {
-      "checked_at": 1797731585,
-      "content_sha256": "4164118ef43b9a72170d93131793502629bf958f6009c578e43945249e31b500",
+      "checked_at": 1797732962,
+      "content_sha256": "b7965797c804738bbc52fe69da4877056f3709bb26beb61d4c1ee3d946170354",
       "occurrence_count": 8998,
       "route_count": 71,
-      "status": "initial",
-      "verified_at": 1797731585
+      "status": "changed",
+      "verified_at": 1797732962
     },
     "taebaek": {
-      "checked_at": 1797731585,
+      "checked_at": 1797732962,
       "status": "failed"
     },
     "wonju": {
-      "checked_at": 1797731585,
+      "checked_at": 1797732962,
       "status": "failed"
     }
   },
