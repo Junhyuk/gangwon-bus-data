@@ -1,0 +1,132 @@
+import unittest
+from io import BytesIO
+from urllib.parse import urlsplit, parse_qs
+from urllib.error import URLError
+
+import providers
+
+
+def page(items, total=1, n=1, size=300):
+    return {"response": {"header": {"resultCode": "00"},
+                         "body": {"items": {"item": items}, "totalCount": total,
+                                  "pageNo": n, "numOfRows": size}}}
+
+
+def responses(*objects):
+    items = iter(objects)
+    return lambda *args: next(items)
+
+
+class ProviderTests(unittest.TestCase):
+    def test_bis_queries_and_order(self):
+        for city, base, path in [
+            ("gangneung", "https://bis.gn.go.kr", "/search/route/map"),
+            ("samcheok", "https://www.samcheok.go.kr/bis", "/search/route/map"),
+            ("sokcho", "https://bis.sokcho.go.kr", "/sokcho/search/route/map"),
+        ]:
+            def fetch(url, query, headers):
+                self.assertEqual(headers["Referer"], base + "/search")
+                if url == base + "/search/route":
+                    self.assertEqual(query, {"keyword": "", "searchBy": "route"} if city == "gangneung" else {})
+                    return {"list": [{"routeId": 12, "routeNm": " 3 ", "startName": "A"}]}
+                self.assertEqual(url, base + path)
+                self.assertEqual(query["routeId"], "12")
+                return {"stationList": [{"stationNm": "B", "stationOrder": 0, "seq": 9, "stationId2": "X",
+                                         "coordnatesy": "37.1", "coordnatesx": 127},
+                                        {"stationName": "C", "stationId": "X", "GPSX": 0, "GPSY": 0}]}
+            data = providers.collect(city, fetch)
+            self.assertEqual(data.routes, [("12", "3", "3", "A", None)])
+            self.assertEqual(data.stops["12"], [("12", 9 if city == "gangneung" else 1, "X", "B", 37.1, 127),
+                                                ("12", 2, "X", "C", None, None)])
+
+    def test_only_operator_duplicates_allowed(self):
+        r = {"routeId": "R", "routeNm": "1"}
+        roster = {"list": [r, dict(r, companyNm="B")]}
+        data = providers.collect("samcheok", responses(roster, {"list": []}))
+        self.assertEqual(data.stops, {"R": []})
+        for city, obj in [("sokcho", roster), ("samcheok", {"list": [r, dict(r, stStaNm="A")]})]:
+            with self.assertRaises(ValueError):
+                providers.collect(city, responses(obj, {"list": []}, {"list": []}))
+
+    def test_missing_or_partial_is_not_empty(self):
+        roster = {"list": [{"routeId": "R", "routeNm": "1"}]}
+        for inputs in [({"list": []},), (roster, {}), (dict(roster, totalCount=2),),
+                       (roster, {"stationList": [{}]}),
+                       (roster, {"stationList": [{"stationNm": "X", "stationOrder": 1}] * 2})]:
+            with self.assertRaises(ValueError):
+                providers.collect("gangneung", responses(*inputs))
+
+    def test_wonju_variants_and_unnamed_stops(self):
+        data = providers.collect("wonju", responses(
+            page({"routeid": "R"}), page([{"nodeid": "A", "nodeord": 2},
+            {"nodeid": "A", "updowncd": 1, "nodeord": 1},
+            {"nodenm": "B", "updowncd": 0, "nodeord": 1}], 3)), "fake")
+        self.assertEqual(data.routes[0].number, "")
+        self.assertEqual(data.stops["R"], [("R#updown=1", 1, "A", "", None, None),
+                                           ("R#updown=0", 1, None, "B", None, None),
+                                           ("R", 2, "A", "", None, None)])
+
+    def test_tago_codes_and_pagination(self):
+        for city, code in [("wonju", "32020"), ("chuncheon", "32010"), ("taebaek", "32050")]:
+            def fetch(url, q, headers):
+                self.assertEqual(q["cityCode"], code)
+                self.assertEqual(q["numOfRows"], 300)
+                if url.endswith("/getRouteNoList"):
+                    return page({"routeid": "R", "routeno": 1})
+                self.assertTrue(url.endswith("/getRouteAcctoThrghSttnList"))
+                self.assertEqual(q["routeId"], "R")
+                if q["pageNo"] == 1:
+                    return page([{"nodenm": str(i)} for i in range(300)], 301)
+                return page({"nodeName": "last"}, 301, 2)
+            data = providers.collect(city, fetch, "fake")
+            self.assertEqual(data.stops["R"][-1], ("R", 300, None, "last", None, None))
+
+    def test_bad_pages_identity_and_headers(self):
+        roster = page({"routeid": "R", "routeno": "1"})
+        for response in [page(None), page([], 1), page([], 0, 2), page([], 0, size=1),
+                         page({"routeid": "R", "routeId": "Y", "nodenm": "B"}),
+                         {"response": {"header": {"resultCode": "22"}, "body": ""}},
+                         {"response": {"header": {"resultCode": "00"}}}]:
+            with self.assertRaises(ValueError):
+                providers.collect("chuncheon", responses(roster, response), "fake")
+
+    def test_only_verified_zero_total_can_publish_an_empty_tago_route(self):
+        roster = page({"routeid": "R", "routeno": "1"})
+        missing = {"response": {"header": {"resultCode": "00"}, "body": ""}}
+        with self.assertRaises(ValueError):
+            providers.collect("taebaek", responses(roster, missing), "fake")
+        empty = page([], total=0)
+        self.assertEqual(providers.collect("taebaek", responses(roster, empty), "fake").stops, {"R": []})
+
+    def test_optional_null_tago_route_is_not_a_mismatch(self):
+        roster = page({"routeid": "R", "routeno": "1"})
+        payload = page({"routeId": None, "nodenm": "A"})
+        self.assertEqual(providers.collect("chuncheon", responses(roster, payload), "fake").stops["R"],
+                         [("R", 0, None, "A", None, None)])
+
+    def test_cross_route_bis_rows_cannot_replace_catalog(self):
+        roster = {"list": [{"routeId": "R", "routeNm": "1"}]}
+        stops = {"stationList": [{"routeId": "X", "stationNm": "A"}]}
+        with self.assertRaises(ValueError):
+            providers.collect("sokcho", responses(roster, stops))
+
+    def test_http_encoding_retry_limit_and_pacing(self):
+        starts = []
+        now = [0]
+        def advance(seconds):
+            now[0] += seconds
+        def send(req, timeout):
+            starts.append(now[0])
+            self.assertEqual(parse_qs(urlsplit(req.full_url).query)["serviceKey"], ["+/="])
+            if len(starts) == 2:
+                result = BytesIO(b'{"ok":1}')
+                result.status = 200
+                return result
+            raise URLError("transport")
+        client = providers.Client(send, lambda: now[0], advance)
+        args = ("https://example.test", {"serviceKey": "+/="}, {})
+        self.assertEqual(client(*args), {"ok": 1})
+        with self.assertRaises(OSError):
+            client(*args)
+        self.assertEqual(len(starts), 5)
+        self.assertTrue(all(b-a >= 0.25 for a,b in zip(starts, starts[1:])))

@@ -1,2 +1,36 @@
-# gangwon-bus-data
-강원 6도시 버스 노선·경유 정류장 정적 자료 배포 | Gangwon bus route and stop snapshots
+# 강원 버스 정적 카탈로그
+
+별도 저장소 `Junhyuk/gangwon-bus-data`의 루트용 프로젝트입니다. Python 3.10+ 표준 라이브러리를 사용합니다. 차량 위치, 도착 예정 시간, 시간표, 사용자·기기 데이터는 수집하지 않습니다.
+
+## 오프라인 검증
+
+이 디렉터리에서 실행합니다. 네트워크, 키, Git 변경은 필요 없습니다.
+
+```sh
+python3 -B -m unittest -v
+sample_dir=$(mktemp -d)
+python3 -B synthetic.py "$sample_dir"
+```
+
+합성 파일은 임시 폴더의 `latest.json`과 6개 `{city}.sqlite`입니다. 도시당 노선 2개, 경유 3건(방향, 중복, NULL, 빈 노선 포함)입니다. 시각은 UTC 2026-12-20 06:00:00 고정이며 `--epoch N`으로 변경할 수 있습니다. 실제 서비스에 사용하거나 이 저장소 루트에 생성하지 마세요. 배포기는 합성 파일이나 외부 DB를 입력받지 않습니다.
+
+## 운영 개시 절차
+
+1. 운영자가 각 BIS·TAGO의 자동 수집 허용 범위와 쿼터를 확인합니다. 공개 이전에는 6개 도시별 재배포 권한, 출처 표시, 이용 조건도 확인하고 요구되는 문구를 먼저 반영합니다. **승인 전에는 배포를 활성화하지 않습니다.**
+2. 검토한 이 프로젝트만 독립 저장소의 `main`에 둡니다. 다른 저장소의 이력·소스, 인증 정보, DB, 테스트 산출물을 포함하지 않습니다. 최초 `latest.json`은 빈 도시 사전이며 이미 운영 중인 포인터·이력을 덮어쓰지 않습니다.
+3. Workflow dispatch 기본값 `mode=offline`은 키나 제공기관 호출 없이 합성 데이터만 검증합니다. 승인된 도시만 Actions 변수 `BIS_GANGNEUNG_ENABLED`, `BIS_SAMCHEOK_ENABLED`, `BIS_SOKCHO_ENABLED` 각각을 `true`로 설정합니다. TAGO 수집 승인 후 Actions secret `TAGO_SERVICE_KEY`에 **디코딩된** 키를 등록합니다. 미설정 도시는 호출하지 않고 PermissionError로 표시합니다.
+4. `mode=smoke`에서 실제 6도시 건수·누락 여부를 확인합니다. 이 단계도 전체 요청량을 소모하지만 파일·이력을 배포하지 않습니다. 로컬에서 승인된 동일 점검은 위 변수를 환경으로 공급한 뒤 `python3 -B delivery.py`입니다. 이전 버전 비교에는 GitHub CLI(`gh`)와 해당 저장소 읽기 권한이 필요합니다.
+5. 검토 완료 후에만 Actions 변수 `CATALOG_RELEASE_ENABLED=true`로 설정합니다. `main` 직접 push 및 Release 생성 권한이 필요합니다. 화·금 06:00 UTC(한국 15:00, Actions 대기 지연 가능)에 실행되며 수동 배포는 별도로 `mode=publish`가 필요합니다. 중지 시 변수를 해제하고 진행 중인 작업도 확인합니다. 배포 후 raw 포인터, 도시별 Release asset 다운로드, 크기·SHA, 이력을 대조합니다.
+
+## 입력 및 검증
+
+- 강릉 `bis.gn.go.kr`, 삼척 `www.samcheok.go.kr/bis`, 속초 `bis.sokcho.go.kr`: 노선 목록과 노선별 경유 정류장만 조회합니다. 전체 건수가 없는 단일 응답은 최초 완전성을 증명하지 못하므로 첫 수동 점검이 중요합니다.
+- 국토교통부 TAGO `BusRouteInfoInqireService`: 원주 32020, 태백 32050, 춘천 32010. 목록과 경유 정류장 각 300행 × 최대 20페이지, 페이지 번호·크기·총합·수신 건수를 검사합니다. 경유 0건은 검증된 페이지의 totalCount=0만 허용하며 빈 본문은 거부합니다.
+- 모든 요청을 직렬화하고 시작 간격을 최소 0.5초로 둡니다. 일시 오류는 최초 요청 포함 최대 3회입니다. 빈 노선 목록, 경유 조회 누락, 중복 키, 이전 노선 ID 유지율 또는 전체 경유 건수 80% 미만, 유지 노선별 경유 건수 50% 미만은 해당 도시 갱신을 차단합니다. 명시된 빈 경유 목록은 누락과 구분합니다.
+- 실패 도시는 기존 항목을 유지하며 최초 실패 시 생략합니다. 나머지 도시 처리 후 실패 종료하여 점검을 요청합니다. 오류 원문·URL·응답은 로그에 남기지 않습니다. 급감이 실제 개편이면 출처 대조 후 정책 변경을 별도 검토하십시오. 기존 포인터 삭제로 검증을 우회하지 마세요.
+
+## 계약 및 복구
+
+`https://raw.githubusercontent.com/Junhyuk/gangwon-bus-data/main/latest.json`의 `cities[city]`가 가리키는 파일은 `https://github.com/Junhyuk/gangwon-bus-data/releases/download/{tag}/{city}.sqlite`입니다. 태그는 UTC `vYYYYMMDD-HHMMSS`, 시간 필드는 UTC epoch 초(수집 시작 기준)입니다. SQLite user_version=1, metadata·route·occurrence 세 테이블입니다. route_index와 position은 0부터 시작합니다. 시각 없는 순서 보존 논리 레코드의 UTF-8 JSON SHA-256과 실제 파일 SHA-256을 구분합니다.
+
+도시당 최대 64 MiB, 노선 10,000개, 경유 500,000건, 필드당 UTF-8 4,096바이트까지 허용합니다. 내용 변경 여부와 관계없이 기존 Release 파일을 내려받아 크기·SHA·메타데이터·건수·순번을 확인합니다. 누락 또는 손상 시 verified_at도 갱신하지 않습니다. 동일 내용은 기존 태그·파일·changed_at을 유지하고 verified_at만 갱신합니다. 변경 도시 파일만 새 Release에 올립니다. 성공 뒤 포인터와 `history/{tag}.json`(추가·삭제·메타데이터 변경·경유 변경 노선 ID와 순서 변경 여부)을 한 커밋으로 push합니다. Release 생성 또는 push 실패 시 원격 포인터는 바뀌지 않습니다. 미참조 Release가 남을 수 있으므로 원격 main과 이력을 확인하고 새 실행으로 재시도합니다. 기존 Release 자산을 교체·삭제하지 마세요. 잘못된 데이터가 이미 배포됐다면 예약을 중지하고 원인을 수정한 뒤 검증한 새 버전을 배포합니다.

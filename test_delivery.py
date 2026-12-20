@@ -1,0 +1,184 @@
+import hashlib
+import json
+import os
+import sqlite3
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from catalog import Catalog, Route, Stop, write_snapshot
+
+import delivery
+
+
+def sample(name="A"):
+    return Catalog([Route("r", "1", name), Route("s", "2")], {
+        "r": [Stop("r", i, "a", "가") for i in range(5)], "s": []})
+
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.assets = self.root / "output"
+        self.assets.mkdir()
+        self.old = {city: write_snapshot(self.root, city, sample(), 100)
+                    for city in ["wonju", "sokcho", "taebaek", "gangneung"]}
+
+    def previous(self, city, entry):
+        return self.root / (city + ".sqlite")
+
+    def test_update_only_changed_preserve_failed_and_unchanged(self):
+        def source(city):
+            if city == "wonju":
+                result = sample("new")
+                result.stops["r"][1] = Stop("r", 1, "b", "나")
+                return result
+            if city == "sokcho":
+                return sample()
+            raise OSError("private detail")
+        latest, changes, errors = delivery.prepare(self.old, self.assets, 200, source, self.previous)
+        self.assertEqual(set(changes), {"wonju"})
+        self.assertEqual(changes["wonju"]["route_edits"], ["r"])
+        self.assertEqual(changes["wonju"]["stop_edits"], ["r"])
+        self.assertEqual(latest["wonju"]["changed_at"], 200)
+        self.assertEqual(latest["sokcho"], dict(self.old["sokcho"], verified_at=200))
+        self.assertEqual(latest["taebaek"], self.old["taebaek"])
+        self.assertNotIn("chuncheon", latest)
+        self.assertEqual(set(errors), {"gangneung", "samcheok", "taebaek", "chuncheon"})
+        self.assertNotIn("private", str(errors))
+
+    def test_decline_or_invalid_data_never_advances_pointer(self):
+        cases = [Catalog([], {}), Catalog([Route("r", "1")], {"r": sample().stops["r"]}),
+                 Catalog(sample().routes, {"r": sample().stops["r"]}),
+                 Catalog(sample().routes, {"r": [], "s": []}),
+                 Catalog([Route("bad\x00id", "1")], {"bad\x00id": []}),
+                 Catalog([Route("r", "1")], {"r": [Stop("r", 1, "x", "X")]*2})]
+        for i, data in enumerate(cases):
+            out = self.assets / str(i)
+            out.mkdir()
+            def source(city):
+                if city == "wonju":
+                    return data
+                raise ValueError
+            latest, changes, errors = delivery.prepare(self.old, out, 200, source, self.previous)
+            self.assertEqual(latest, self.old)
+            self.assertFalse(changes)
+            self.assertIn("wonju", errors)
+
+    def test_corrupt_baseline_rejects_diff(self):
+        self.old["wonju"]["sha256"] = "0"*64
+        latest, changes, _ = delivery.prepare(self.old, self.assets, 200, lambda _: sample("B"), self.previous)
+        self.assertEqual(latest["wonju"], self.old["wonju"])
+        self.assertNotIn("wonju", changes)
+        self.assertIn("samcheok", changes)
+
+    def test_unchanged_requires_intact_release_before_reverification(self):
+        self.old["wonju"]["sha256"] = "0" * 64
+        def download(city, entry):
+            if city == "taebaek":
+                raise FileNotFoundError
+            return self.previous(city, entry)
+        latest, changes, errors = delivery.prepare(self.old, self.assets, 200, lambda _: sample(), download)
+        for city in ("taebaek", "wonju"):
+            self.assertEqual(latest[city], self.old[city])
+            self.assertIn(city, errors)
+            self.assertNotIn(city, changes)
+        self.assertEqual(latest["sokcho"], dict(self.old["sokcho"], verified_at=200))
+
+    def test_consumer_descriptor_limits(self):
+        for key, size in [("size_bytes", 64 * 1024 * 1024),
+                          ("route_count", 10_000), ("occurrence_count", 500_000)]:
+            with self.subTest(key=key):
+                entry = dict(self.old["wonju"])
+                entry[key] = size
+                delivery.check_previous("wonju", entry, 200)
+                entry[key] += 1
+                with self.assertRaises(ValueError):
+                    delivery.check_previous("wonju", entry, 200)
+
+    def test_reuse_rejects_invalid_positions_and_counts_even_if_file_hash_matches(self):
+        cases = {"wonju": "UPDATE route SET stop_count=0",
+                 "sokcho": "UPDATE occurrence SET position=position+1",
+                 "taebaek": "UPDATE route SET route_index=route_index+1"}
+        for city, sql in cases.items():
+            path = self.previous(city, self.old[city])
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(sql)
+            self.old[city]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        latest, _, errors = delivery.prepare(self.old, self.assets, 200, lambda _: sample(), self.previous)
+        self.assertEqual(errors.keys(), cases.keys())
+        for city in cases:
+            self.assertEqual(latest[city], self.old[city])
+
+    def test_first_snapshot_must_fit_consumer_limits(self):
+        routes = [Route(str(i), "1") for i in range(10_001)]
+        many = Catalog(routes, {r.id: [] for r in routes})
+        long_stop = Catalog([Route("r", "1")], {"r": [Stop("r", 1, None, "가" * 1366)]})
+        missing_lon = Catalog([Route("r", "1")], {"r": [Stop("r", 1, None, "A", 37.0, None)]})
+        for i, data in enumerate([many, sample("x" * 4097), long_stop, missing_lon]):
+            with self.subTest(i=i), TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+                write_snapshot(Path(tmp), "wonju", data, 100)
+
+    def test_invalid_previous_descriptor_cannot_be_refreshed(self):
+        self.old["wonju"]["tag"] = "../unexpected"
+        latest, _, errors = delivery.prepare(self.old, self.assets, 200, lambda _: sample(), self.previous)
+        self.assertEqual(latest["wonju"], self.old["wonju"])
+        self.assertIn("wonju", errors)
+
+    def test_release_precedes_pointer_no_shell_interpolation(self):
+        events = []
+        def run(args, **kwargs):
+            self.assertFalse(kwargs.get("shell"))
+            events.append(args)
+            if args[:3] == ["gh", "release", "create"]:
+                self.assertFalse((self.root / "latest.json").exists())
+                self.assertIn(str(self.assets / "wonju.sqlite"), args)
+                self.assertNotIn(str(self.assets / "sokcho.sqlite"), args)
+        changes = {"wonju": {"added": ["$(example)"]}}
+        with patch("subprocess.run", run):
+            delivery.publish(self.root, self.assets, self.old, changes, 100)
+        self.assertEqual(events[0][:3], ["gh", "release", "create"])
+        self.assertEqual(events[-1][:2], ["git", "push"])
+        self.assertNotIn("example", str(events))
+        manifest = json.loads((self.root / "latest.json").read_text())
+        self.assertEqual(manifest["cities"], self.old)
+        self.assertEqual(json.loads(next((self.root / "history").glob("*.json")).read_text()), changes)
+
+    def test_failed_release_never_replaces_pointer(self):
+        with patch("subprocess.run", side_effect=OSError), self.assertRaises(OSError):
+            delivery.publish(self.root, self.assets, self.old, {"wonju": {}}, 100)
+        self.assertFalse((self.root / "latest.json").exists())
+
+    def test_no_release_when_unchanged(self):
+        with patch("subprocess.run") as run:
+            delivery.publish(self.root, self.assets, self.old, {}, 100)
+        self.assertTrue(all(call.args[0][0] == "git" for call in run.call_args_list))
+        self.assertFalse((self.root / "history").exists())
+
+    def test_opt_in_and_repository_guard(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(delivery.allowed())
+            os.environ.update(GITHUB_REPOSITORY="Junhyuk/gangwon-bus-data", GITHUB_REF="refs/heads/main",
+                              GITHUB_ACTIONS="true", CATALOG_RELEASE_ENABLED="true",
+                              GITHUB_EVENT_NAME="workflow_dispatch", CATALOG_MODE="smoke")
+            self.assertFalse(delivery.allowed())
+            os.environ["CATALOG_MODE"] = "publish"
+            self.assertTrue(delivery.allowed())
+            os.environ.update(GITHUB_EVENT_NAME="schedule", CATALOG_MODE="")
+            self.assertTrue(delivery.allowed())
+            os.environ["GITHUB_REF"] = "refs/heads/topic"
+            self.assertFalse(delivery.allowed())
+
+    def test_only_approved_bis_city_may_be_contacted_in_live_smoke(self):
+        (self.root / "latest.json").write_text('{"schema_version":1,"cities":{}}')
+        with patch.dict(os.environ, {"BIS_SOKCHO_ENABLED": "true"}, clear=True), \
+             patch("delivery.__file__", str(self.root / "delivery.py")), \
+             patch("sys.argv", ["delivery.py"]), patch("delivery.collect", return_value=sample()) as contact, \
+             patch("delivery.publish") as upload, patch("builtins.print"):
+            delivery.main()
+        self.assertEqual([call.args[0] for call in contact.call_args_list], ["sokcho"])
+        upload.assert_not_called()

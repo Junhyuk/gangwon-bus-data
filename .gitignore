@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.sqlite*
+.env*
+.DS_Store
+latest.json.tmp
+!.github/

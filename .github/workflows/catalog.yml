@@ -1,0 +1,61 @@
+name: Gangwon static catalogs
+"on":
+  schedule:
+    - cron: '0 6 * * 2,5' # 15:00 KST
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        description: Only publish after redistribution approval and successful smoke
+        default: offline
+        options: [offline, smoke, publish]
+
+concurrency:
+  group: catalog-main
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Offline tests and synthetic interchange
+        run: |
+          python3 -B -m unittest -v
+          python3 -B synthetic.py "$RUNNER_TEMP/synthetic"
+
+  collect:
+    needs: offline
+    if: >-
+      github.repository == 'Junhyuk/gangwon-bus-data' &&
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke') ||
+       ((github.event_name == 'schedule' || inputs.mode == 'publish') &&
+        vars.CATALOG_RELEASE_ENABLED == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Collect and compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAGO_SERVICE_KEY: ${{ secrets.TAGO_SERVICE_KEY }}
+          BIS_GANGNEUNG_ENABLED: ${{ vars.BIS_GANGNEUNG_ENABLED }}
+          BIS_SAMCHEOK_ENABLED: ${{ vars.BIS_SAMCHEOK_ENABLED }}
+          BIS_SOKCHO_ENABLED: ${{ vars.BIS_SOKCHO_ENABLED }}
+          CATALOG_RELEASE_ENABLED: ${{ vars.CATALOG_RELEASE_ENABLED }}
+          CATALOG_MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || [ "$CATALOG_MODE" = publish ]; then
+            python3 -B delivery.py --publish
+          else
+            python3 -B delivery.py
+          fi
