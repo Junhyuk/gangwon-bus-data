@@ -34,7 +34,7 @@ Actions 작업은 `actions/checkout` v6.1.0과 `actions/setup-python` v6의 전�
 
 ## 수집 전용 결과
 
-`checks.json`은 앱이 읽는 `latest.json`과 독립적인 운영용 집계입니다. `schema_version: 1` 및 `checks[city]`만 포함합니다. 도시마다 이번 `status`와 `checked_at`, 마지막 정상 수집의 `verified_at`·`content_sha256`·`route_count`·`occurrence_count`만 기록합니다. 시각은 UTC epoch 초입니다. 최초 성공은 `initial`, 이후 마지막 정상 논리 해시와 비교해 `changed` 또는 `unchanged`입니다. 노선·경유의 이름·ID, 응답, URL, 오류 상세는 저장하지 않습니다.
+`checks.json`은 앱이 읽는 `latest.json`과 독립적인 운영용 집계입니다. `schema_version: 1` 및 `checks[city]`만 포함합니다. 도시마다 이번 `status`와 `checked_at`, 마지막 정상 수집의 `verified_at`·`content_sha256`·`route_count`·`occurrence_count` 및 현재 논리 내용을 처음 관측한 실행의 시각 `changed_at`을 기록합니다. 세 시각은 모두 해당 수집 실행의 **시작 시각**(UTC epoch 초, Actions 요약은 날짜 포함 KST)입니다. 도시별 수집 완료 시각이나 제공기관의 노선 개편 시각이 아닙니다. 최초 성공은 `initial`, 이후 마지막 정상 논리 해시와 비교해 `changed` 또는 `unchanged`입니다. `changed_at`은 최초 성공이나 수집된 논리 해시 변경 시에만 갱신하며, 변경 없음 또는 수집 실패 시 유지합니다. 성공 이력이 없거나 이전 v1 집계의 변경 시각을 확정할 수 없으면 필드를 생략하고 요약에 `unknown`으로 표시합니다. 이전 상태가 `initial` 또는 `changed`이고 성공 확인 시각이 해당 검사 시각과 같을 때는 그 `verified_at`을 변경 시각으로 복원합니다. 노선·경유의 이름·ID, 응답, URL, 오류 상세는 저장하지 않습니다.
 
 수집·검증 실패 또는 직전 정상 노선/경유 총건수의 80% 미만이면 `failed`로 표시하고 마지막 정상 수치를 유지합니다. 성공 이력이 없으면 상태와 확인 시각만 표기합니다. 실패 도시가 있으면 집계를 반영한 뒤 실패 종료합니다. 기존 집계 파일이 손상되면 덮어쓰지 않고 중단합니다. 개별 노선 ID·노선별 경유 감소 검사는 원본 비교가 가능한 배포·smoke에서만 수행합니다.
 

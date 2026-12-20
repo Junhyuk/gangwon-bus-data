@@ -184,17 +184,85 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(set(payload["checks"]),
                          {"gangneung", "samcheok", "sokcho", "wonju", "taebaek", "chuncheon"})
         for entry in payload["checks"].values():
-            self.assertEqual(set(entry), {"status", "checked_at", "verified_at", "route_count",
+            self.assertEqual(set(entry), {"status", "checked_at", "verified_at", "changed_at", "route_count",
                                           "occurrence_count", "content_sha256"})
             self.assertRegex(entry["content_sha256"], r"^[0-9a-f]{64}$")
             self.assertEqual(entry["status"], "initial")
             self.assertEqual(entry["checked_at"], 200)
             self.assertEqual(entry["verified_at"], 200)
+            self.assertEqual(entry["changed_at"], 200)
             self.assertEqual((entry["route_count"], entry["occurrence_count"]), (2, 5))
         self.assertNotIn("private", str(payload) + summary + str(self.commands))
         self.assertTrue(all(args[0] == "git" for args in self.commands))
         self.assertEqual(self.commands[0], ("git", "add", "--", "checks.json"))
         self.assertEqual(self.commands[1][self.commands[1].index("--") + 1:], ("checks.json",))
+
+    def test_aggregate_change_time_preserves_unchanged_and_failed(self):
+        self.scheduled_run({}, lambda _: sample(), check=True, epoch=100)
+        def update(city):
+            if city == "taebaek":
+                raise OSError("private")
+            return sample("changed") if city == "wonju" else sample()
+        code, _, summary = self.scheduled_run({}, update, check=True, epoch=200)
+        self.assertEqual(code, 1)
+        checks = json.loads((self.root / "checks.json").read_text())["checks"]
+        self.assertIn("changed_at", checks["wonju"])
+        self.assertEqual((checks["wonju"]["status"], checks["wonju"]["changed_at"]), ("changed", 200))
+        self.assertEqual((checks["sokcho"]["status"], checks["sokcho"]["changed_at"]), ("unchanged", 100))
+        self.assertEqual((checks["taebaek"]["status"], checks["taebaek"]["verified_at"], checks["taebaek"]["changed_at"]), ("failed", 100, 100))
+        self.assertIn("1970-01-01 09:03:20 KST", summary)
+        self.assertIn("1970-01-01 09:01:40 KST", summary)
+        self.assertIn("Collection run start times", summary)
+        self.assertIn("First seen or last content change", summary)
+        self.assertNotIn("private", summary)
+
+    def test_legacy_change_time_only_when_definitely_known(self):
+        self.scheduled_run({}, lambda _: sample(), check=True, epoch=100)
+        path = self.root / "checks.json"
+        payload = json.loads(path.read_text())
+        for entry in payload["checks"].values():
+            entry.pop("changed_at", None)
+        payload["checks"]["wonju"]["status"] = "unchanged"
+        payload["checks"]["taebaek"].update(status="failed", checked_at=150)
+        payload["checks"]["chuncheon"]["status"] = "changed"
+        path.write_text(json.dumps(payload))
+        code, _, summary = self.scheduled_run({}, lambda _: sample(), check=True, epoch=200)
+        self.assertEqual(code, 0)
+        checks = json.loads(path.read_text())["checks"]
+        self.assertIn("changed_at", checks["gangneung"])
+        self.assertEqual(checks["gangneung"]["changed_at"], 100)
+        self.assertEqual(checks["chuncheon"]["changed_at"], 100)
+        self.assertNotIn("changed_at", checks["wonju"])
+        self.assertNotIn("changed_at", checks["taebaek"])
+        self.assertIn("unknown", summary.lower())
+
+    def test_aggregate_bad_change_time_rejected_before_any_collection(self):
+        self.scheduled_run({}, lambda _: sample(), check=True, epoch=100)
+        path = self.root / "checks.json"
+        valid = json.loads(path.read_text())
+        for bad in (0, 101, True, "100"):
+            payload = dict(valid, checks=dict(valid["checks"], wonju=dict(valid["checks"]["wonju"], changed_at=bad)))
+            path.write_text(json.dumps(payload))
+            calls = []
+            with self.assertRaises(ValueError):
+                self.scheduled_run({}, calls.append, check=True, epoch=200)
+            self.assertEqual(calls, [])
+            self.assertEqual(json.loads(path.read_text()), payload)
+
+    def test_retry_retains_legacy_record_and_reports_known_change_time(self):
+        self.scheduled_run({}, lambda _: sample(), check=True, epoch=100)
+        path = self.root / "checks.json"
+        payload = json.loads(path.read_text())
+        for entry in payload["checks"].values():
+            entry.pop("changed_at", None)
+        payload["checks"]["wonju"] = {"status": "failed", "checked_at": 100}
+        path.write_text(json.dumps(payload))
+        before = payload["checks"]["gangneung"].copy()
+        code, _, summary = self.scheduled_run({}, lambda _: sample(), retry=True, manual=True, epoch=200)
+        self.assertEqual(code, 0)
+        after = json.loads(path.read_text())["checks"]
+        self.assertEqual(after["gangneung"], before)
+        self.assertIn("| gangneung | 1970-01-01 09:01:40 KST |", summary)
 
     def test_check_reopens_private_snapshots_and_rejects_corruption(self):
         paths = []

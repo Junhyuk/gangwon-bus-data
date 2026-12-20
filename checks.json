@@ -1,6 +1,7 @@
 {
   "checks": {
     "chuncheon": {
+      "changed_at": 1797736565,
       "checked_at": 1797737438,
       "content_sha256": "1baa2ca95c6fcd23e21e5ce72eb2372c07be6fd71a4bd32a40e64c811f5ace5f",
       "occurrence_count": 16444,
@@ -9,6 +10,7 @@
       "verified_at": 1797737438
     },
     "gangneung": {
+      "changed_at": 1797734561,
       "checked_at": 1797737438,
       "content_sha256": "839aab89f04dc91c0a8b67085f02633cf650c09fcd91e9e577d2ef97c0ed54fb",
       "occurrence_count": 5945,
@@ -17,6 +19,7 @@
       "verified_at": 1797737438
     },
     "samcheok": {
+      "changed_at": 1797734561,
       "checked_at": 1797737438,
       "content_sha256": "ded5b23add63943cc84d617ab54bcad8a2745da58f3fc61ae5c2857dda965a88",
       "occurrence_count": 4741,
@@ -25,6 +28,7 @@
       "verified_at": 1797737438
     },
     "sokcho": {
+      "changed_at": 1797734561,
       "checked_at": 1797737438,
       "content_sha256": "fbbfa13077bbb49ace8f3c3e7d867e1c01402895e9ddf8656fa174ec1d74e149",
       "occurrence_count": 8998,
@@ -33,6 +37,7 @@
       "verified_at": 1797737438
     },
     "taebaek": {
+      "changed_at": 1797735840,
       "checked_at": 1797737438,
       "content_sha256": "9ec7def65be429499d523939b6968a944ff6e30dadebd144d266310d25de3dcf",
       "occurrence_count": 2098,
@@ -41,6 +46,7 @@
       "verified_at": 1797737438
     },
     "wonju": {
+      "changed_at": 1797737438,
       "checked_at": 1797737438,
       "content_sha256": "b689be663215b28e04c7145b2dfd1631c11efd502a7465ccb8c3d261bc57eb81",
       "occurrence_count": 18127,

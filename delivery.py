@@ -10,6 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 
 from catalog import (Catalog, MAX_BYTES, MAX_OCCURRENCES, MAX_ROUTES, NAMESPACES,
                      diff, json_bytes, read_previous, tag, write_snapshot)
@@ -111,11 +112,21 @@ def previous_aggregates(path, epoch, retry_failed):
                 or not 1 <= item["route_count"] <= MAX_ROUTES
                 or not 0 <= item["occurrence_count"] <= MAX_OCCURRENCES):
             raise ValueError("invalid check metrics")
+        if "changed_at" in item and (type(item["changed_at"]) is not int
+                                     or not 0 < item["changed_at"] <= item["verified_at"]):
+            raise ValueError("invalid change time")
         previous[city] = {key: item[key] for key in
                           ("content_sha256", "verified_at", "route_count", "occurrence_count")}
+        if "changed_at" in item:
+            previous[city]["changed_at"] = item["changed_at"]
+        elif item["status"] in ("initial", "changed") and item["verified_at"] == item["checked_at"]:
+            previous[city]["changed_at"] = item["verified_at"]
         if retry_failed:
             failed = item["status"] == "failed"
-            if (item.keys() != previous[city].keys() | {"checked_at", "status"}
+            allowed = {"content_sha256", "verified_at", "route_count", "occurrence_count", "checked_at", "status"}
+            if "changed_at" in item:
+                allowed.add("changed_at")
+            if (item.keys() != allowed
                     or failed != (item["verified_at"] < item["checked_at"])):
                 raise ValueError("inconsistent retry baseline")
             if not failed:
@@ -143,19 +154,24 @@ def check_only(root, folder, epoch, source, retry_failed=False):
                     changes.add(city)
             latest[city] = {key: entry[key] for key in
                             ("content_sha256", "verified_at", "route_count", "occurrence_count")}
+            if city not in old or city in changes:
+                latest[city]["changed_at"] = epoch
+            elif "changed_at" in old[city]:
+                latest[city]["changed_at"] = old[city]["changed_at"]
         except Exception as exc:
             errors[city] = error_category(exc)
     mode = "retry-failed (not a full collection; no release)" if retry_failed else "collection only (no release)"
-    checks = report_checks(old, latest, changes, errors, epoch, mode, retained)
+    checks = report_checks(old, latest, changes, errors, epoch, mode, retained, aggregate=True)
     if len(retained) == len(NAMESPACES):
         return 0
     for city, metrics in latest.items():
-        checks[city].update(metrics)
+        if city not in retained:
+            checks[city].update(metrics)
     commit_json(root, "checks.json", {"schema_version": 1, "checks": checks}, tag(epoch))
     return int(bool(errors))
 
 
-def report_checks(old, latest, changes, errors, epoch, mode, retained=None):
+def report_checks(old, latest, changes, errors, epoch, mode, retained=None, aggregate=False):
     checks = {}
     lines = [f"### Catalog comparison: {mode}", "",
              "| City | Status | Routes | Occurrences | Error |", "|---|---|---:|---:|---|"]
@@ -178,6 +194,18 @@ def report_checks(old, latest, changes, errors, epoch, mode, retained=None):
         entry = {} if city in errors else latest[city]
         routes, stops = entry.get("route_count", "-"), entry.get("occurrence_count", "-")
         lines.append(f"| {city} | {status} | {routes} | {stops} | {errors.get(city, '-')} |")
+    if aggregate:
+        kst = timezone(timedelta(hours=9))
+        def time_kst(value):
+            return datetime.fromtimestamp(value, kst).strftime("%Y-%m-%d %H:%M:%S KST") if value else "unknown"
+        lines.extend(["", "Collection run start times (KST), not provider effective dates or completion times.", "",
+                      "| City | First seen or last content change | Last successful run | Last check |",
+                      "|---|---|---|---|"])
+        for city in NAMESPACES:
+            entry = (retained or {}).get(city, latest.get(city, {}))
+            changed_at = entry.get("changed_at", old.get(city, {}).get("changed_at"))
+            lines.append(f"| {city} | {time_kst(changed_at)} | "
+                         f"{time_kst(entry.get('verified_at'))} | {time_kst(checks[city]['checked_at'])} |")
     report = "\n".join(lines)
     print(report)
     if summary := os.getenv("GITHUB_STEP_SUMMARY"):
