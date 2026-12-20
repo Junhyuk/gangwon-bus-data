@@ -5,9 +5,11 @@ import math
 import re
 import ssl
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from catalog import Catalog, Route, Stop
@@ -26,18 +28,37 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def retry_after(value, now):
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        return max(10, float(value))
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(10, date.timestamp() - now)
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 60
+
+
 class Client:
     """One instance shared across all cities, pages and retries."""
 
-    def __init__(self, send=None, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, send=None, clock=time.monotonic, sleep=time.sleep, wall_clock=time.time):
         self.send = send or build_opener(NoRedirect()).open
         self.clock, self.sleep = clock, sleep
+        self.wall_clock = wall_clock
         self.ready = 0
+        self.host_ready = {}
 
     def __call__(self, url, params, headers):
+        host = urlsplit(url).hostname
+        if self.host_ready.get(host, 0) > self.clock():
+            raise OSError("host rate limited")
         request = Request(url + ("?" + urlencode(params) if params else ""), headers=headers)
+        retry_at = 0
         for attempt in range(3):
-            self.sleep(max(0, self.ready - self.clock()))
+            self.sleep(max(0, max(self.ready, retry_at, self.host_ready.get(host, 0)) - self.clock()))
             self.ready = self.clock() + 0.5
             try:
                 with self.send(request, timeout=20) as response:
@@ -56,17 +77,17 @@ class Client:
             except HTTPError as exc:
                 exc.close()
                 if exc.code == 429:
-                    delay = exc.headers.get("Retry-After", "")
-                    self.ready = self.clock() + (max(10, int(delay)) if delay.isdecimal() else 60)
-                    if self.ready - self.clock() > 60:
-                        raise
+                    delay = retry_after(exc.headers.get("Retry-After", ""), self.wall_clock())
+                    self.host_ready[host] = self.clock() + delay
+                    if delay > 60:
+                        raise OSError("host rate limited") from None
                 elif exc.code not in {408, 500, 502, 503, 504}:
                     raise
             except (OSError, HTTPException) as exc:
                 reason = exc.reason if isinstance(exc, URLError) else exc
                 if isinstance(reason, ssl.SSLError):
                     raise TLSFailure("TLS connection failed") from None
-            self.ready = max(self.ready, self.clock() + 2 ** attempt)
+            retry_at = self.clock() + 2 ** attempt
         raise OSError("retry limit")
 
 

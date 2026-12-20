@@ -2,7 +2,7 @@ import ssl
 import unittest
 from io import BytesIO
 from urllib.parse import urlsplit, parse_qs
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import providers
 
@@ -150,3 +150,47 @@ class ProviderTests(unittest.TestCase):
             client(*args)
         self.assertEqual(len(starts), 5)
         self.assertTrue(all(b-a >= 0.25 for a,b in zip(starts, starts[1:])))
+
+    def test_long_retry_after_blocks_only_shared_tago_host_until_expiry(self):
+        for value in ("7200", "Mon, 21 Dec 2026 08:00:00 GMT"):
+            with self.subTest(value=value):
+                starts = []
+                now = [0]
+                def advance(seconds):
+                    now[0] += seconds
+                def send(req, timeout):
+                    starts.append((req.host, now[0]))
+                    if len(starts) == 1:
+                        raise HTTPError(req.full_url, 429, "limited", {"Retry-After": value}, BytesIO())
+                    result = BytesIO(b'{"ok":1}')
+                    result.status = 200
+                    return result
+
+                client = providers.Client(send, lambda: now[0], advance,
+                                          wall_clock=lambda: 1797832800 + now[0])
+                with self.assertRaises(OSError):
+                    client("https://apis.data.go.kr/routes", {"cityCode": "32020"}, {})
+                self.assertEqual(client("https://bis.gn.go.kr/routes", {}, {}), {"ok": 1})
+                self.assertEqual(starts, [("apis.data.go.kr", 0), ("bis.gn.go.kr", 0.5)])
+                now[0] = 7199
+                with self.assertRaises(OSError):
+                    client("https://apis.data.go.kr/stops", {"cityCode": "32050"}, {})
+                self.assertEqual(now[0], 7199)
+                self.assertEqual(len(starts), 2)
+                now[0] = 7200
+                self.assertEqual(client("https://apis.data.go.kr/routes", {}, {}), {"ok": 1})
+
+    def test_short_retry_after_http_date_uses_wall_clock_and_bounded_retries(self):
+        starts = []
+        now = [0]
+        def advance(seconds):
+            now[0] += seconds
+        def send(req, timeout):
+            starts.append(now[0])
+            date = "Mon, 21 Dec 2026 06:00:30 GMT"
+            raise HTTPError(req.full_url, 429, "limited", {"Retry-After": date}, BytesIO())
+
+        client = providers.Client(send, lambda: now[0], advance, wall_clock=lambda: 1797832800 + now[0])
+        with self.assertRaises(OSError):
+            client("https://example.test", {}, {})
+        self.assertEqual(starts, [0, 30, 40])
