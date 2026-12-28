@@ -1,0 +1,58 @@
+name: Ubuntu catalog connectivity smoke
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/ubuntu-network-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: catalog-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  sample:
+    if: >-
+      github.repository == 'Junhyuk/gangwon-bus-data' &&
+      github.ref == 'refs/heads/main' &&
+      (vars.CATALOG_COLLECTION_ENABLED == 'true' || vars.CATALOG_RELEASE_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - name: Validate code and fixture interchange
+        run: |
+          python3 -B -m unittest -q
+          python3 -B synthetic.py "$RUNNER_TEMP/synthetic"
+      - name: Check one route per enabled city without publishing
+        env:
+          TAGO_SERVICE_KEY: ${{ secrets.TAGO_SERVICE_KEY }}
+          BIS_GANGNEUNG_ENABLED: ${{ vars.BIS_GANGNEUNG_ENABLED }}
+          BIS_SAMCHEOK_ENABLED: ${{ vars.BIS_SAMCHEOK_ENABLED }}
+          BIS_SOKCHO_ENABLED: ${{ vars.BIS_SOKCHO_ENABLED }}
+        run: |
+          python3 -B - <<'PY'
+          import os
+          from contextlib import closing
+          from probe import Client, NAMESPACES, sample
+          from providers import TAGO
+          key = os.environ.pop("TAGO_SERVICE_KEY", "").strip()
+          failed = []
+          with closing(Client()) as client:
+              for city in NAMESPACES:
+                  status, stage, routes, stops, reason = sample(city, client, key)
+                  print(city, status, stage, routes, stops, reason, flush=True)
+                  if city in TAGO:
+                      print(client.tago_diagnostic(city), flush=True)
+                  if status != "sampled":
+                      failed.append(city)
+          if failed:
+              raise SystemExit("Incomplete samples for " + ", ".join(failed))
+          PY
+      - name: Verify Gangneung schedule without publishing
+        if: ${{ !cancelled() && vars.BIS_GANGNEUNG_ENABLED == 'true' }}
+        run: python3 -B schedule_delivery.py
