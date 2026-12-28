@@ -188,7 +188,11 @@ class Client:
             with self._open(request, timeout=timeout) as response:
                 yield response
             return
+        # A slow retry must not extend the timeout of subsequent normal pages.
+        if self._tago is not None and self._tago_timeout != timeout:
+            self.close()
         if self._tago is None:
+            self._tago_timeout = timeout
             self._tago = HTTPSConnection("apis.data.go.kr", timeout=timeout)
         try:
             self._tago.request("GET", request.selector, headers=dict(request.header_items()))
@@ -201,11 +205,11 @@ class Client:
             self.close()
             raise
 
-    def _read_json(self, request):
+    def _read_json(self, request, timeout=20):
         # The client is serial: a timeout before request() returns includes
         # connection establishment, TLS negotiation and sending the request.
         self._timeout_stage = _Reason.TimeoutRequest
-        with self.send(request, timeout=20) as response:
+        with self.send(request, timeout=timeout) as response:
             if response.status != 200:
                 raise _mark(ValueError("unexpected HTTP status"), _http_reason(response.status))
             self._timeout_stage = _Reason.TimeoutBody
@@ -237,12 +241,13 @@ class Client:
                 state = self._cities.get(city)
         history = []
         retry_at = 0
+        timeout = 20
         for attempt in range(3 + len(_COOLDOWNS)):
             self.sleep(max(0, max(self.ready, retry_at, self.host_ready.get(host, 0)) - self.clock()))
             self.ready = self.clock() + 0.5
             last = _Reason.InvalidPayload
             try:
-                result = self._read_json(request)
+                result = self._read_json(request, timeout)
                 if "OpenAPI_ServiceResponse" in result:
                     last = _portal_reason(result)
                     return result
@@ -285,6 +290,8 @@ class Client:
             elif attempt >= 2:
                 break  # Only another exact 99 can extend a bulk recovery.
             else:
+                if state and last == _Reason.Timeout:
+                    timeout = min(timeout + 20, 60)
                 delay = 2 ** attempt
             retry_at = self.clock() + delay
         raise _mark(OSError("retry limit"), last)

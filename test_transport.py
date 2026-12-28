@@ -30,6 +30,16 @@ class TagoTransportTests(unittest.TestCase):
                              "sends=3 retry99=0 cooldowns=0 recovered=0 last=TimeoutRequest/TimeoutHeaders/TimeoutBody")
 
     @patch("providers.HTTPSConnection")
+    def test_tago_timeout_backoff_resets_on_next_page(self, connection):
+        session = connection.return_value
+        session.getresponse.side_effect = [TimeoutError(), TimeoutError(), self.reply(), self.reply()]
+        with closing(Client(sleep=lambda _: None)) as client:
+            for page in (1, 2):
+                client(TAGO_ROUTES, {"cityCode": "32020", "pageNo": page}, {})
+        self.assertEqual([c.kwargs["timeout"] for c in connection.call_args_list], [20, 40, 60, 20])
+        self.assertEqual(session.request.call_count, 4)
+
+    @patch("providers.HTTPSConnection")
     def test_each_long_cooldown_releases_connection_before_waiting(self, connection):
         session = connection.return_value
         session.getresponse.side_effect = [
