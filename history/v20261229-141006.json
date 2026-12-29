@@ -1,0 +1,37 @@
+{
+  "chuncheon": {
+    "added": [],
+    "order_changed": true,
+    "removed": [],
+    "route_edits": [],
+    "stop_edits": []
+  },
+  "gangneung": {
+    "added": [],
+    "order_changed": false,
+    "removed": [
+      "42001013",
+      "42002002",
+      "42002024",
+      "42002061",
+      "42002099",
+      "42002100",
+      "42002101",
+      "42002102",
+      "42002126",
+      "42002140",
+      "42091006",
+      "42091013",
+      "42092104"
+    ],
+    "route_edits": [],
+    "stop_edits": []
+  },
+  "wonju": {
+    "added": [],
+    "order_changed": true,
+    "removed": [],
+    "route_edits": [],
+    "stop_edits": []
+  }
+}
